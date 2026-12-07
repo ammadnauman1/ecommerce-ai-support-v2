@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+psycopg[binary]>=3.2.10
+httpx
+itsdangerous
+cryptography

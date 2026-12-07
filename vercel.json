@@ -1,0 +1,7 @@
+{
+  "functions": { "api/index.py": { "maxDuration": 60, "includeFiles": "schema.sql" } },
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/index.py" },
+    { "source": "/health", "destination": "/api/index.py" }
+  ]
+}
