@@ -55,6 +55,10 @@ CANDIDATE_CHAT_MODELS = list(
     )
 )
 
+NO_INFO = "I don’t have enough information to answer that."
+SECURITY_MSG = "For security, I can’t share order details. Please provide your order number and the email used at checkout."
+ORDER_STATUSES = ["Pending", "Processing", "Shipped", "Delivered", "Cancelled"]
+
 pool = None
 _pool_error = None
 
@@ -197,7 +201,7 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title=APP_NAME, version="2.1.0", lifespan=lifespan)
+app = FastAPI(title=APP_NAME, version="2.2.0", lifespan=lifespan)
 
 allowed_origins = [o for o in [APP_URL, "http://localhost:8000", "http://127.0.0.1:8000"] if o]
 app.add_middleware(
@@ -314,6 +318,7 @@ def embed_text(text_value):
 
 
 def index_source(seller_id, store_id, source_type, source_id, text_value, metadata=None):
+    """Delete old embeddings of this item and create new ones (used after add AND update)."""
     if not GEMINI_API_KEY:
         return
     try:
@@ -331,6 +336,10 @@ def index_source(seller_id, store_id, source_type, source_id, text_value, metada
             )
     except Exception:
         pass
+
+
+def product_text(p):
+    return f"Product: {p['title']}. Description: {p['description']}. Price: {p['price']} {p['currency']}. Availability: {p['inventory_status']}. Tags: {p['tags']}"
 
 
 def retrieve_context(seller_id, store_id, question, limit=7):
@@ -404,6 +413,47 @@ def fallback_store_answer(seller_id, store_id, question):
     return "\n\n".join(all_facts) if all_facts else None
 
 
+# ---------- order helpers (privacy: order number AND email must both match) ----------
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+ORDER_WORD_RE = re.compile(r"\b(order|package|parcel|shipment|delivery|tracking)\b", re.I)
+STATUS_RE = re.compile(r"\b(status|track\w*|where is|where's|when (will|does|is)|arrive|shipped|delivered|eta|my order)\b", re.I)
+HUMAN_RE = re.compile(r"\b(human|person|agent|representative|real support)\b", re.I)
+
+
+def norm_order(n):
+    return (n or "").strip().lstrip("#").lower()
+
+
+def extract_email(text_value):
+    found = EMAIL_RE.findall(text_value or "")
+    return found[-1].lower() if found else None
+
+
+def extract_order_candidates(text_value):
+    t = EMAIL_RE.sub(" ", text_value or "")
+    return {norm_order(tok) for tok in re.findall(r"#?[A-Za-z0-9][A-Za-z0-9\-]*", t) if any(c.isdigit() for c in tok)}
+
+
+def format_order(o):
+    items = o.get("items") or []
+    parts = []
+    for i in items:
+        if isinstance(i, dict):
+            parts.append(f"{i.get('quantity', 1)} x {i.get('name') or i.get('title') or 'Item'}")
+        else:
+            parts.append(str(i))
+    lines = [
+        f"Here are the details for order {o['order_number']}:",
+        f"- Status: {o['status']}",
+        f"- Items: {', '.join(parts) or 'Not available'}",
+        f"- Total: {o['total']} {o['currency']}",
+        f"- Tracking number: {o['tracking_number']}" if o.get("tracking_number") else "- Tracking: not available yet",
+    ]
+    if o.get("expected_delivery"):
+        lines.append(f"- Expected delivery: {o['expected_delivery'].strftime('%d %b %Y')}")
+    return "\n".join(lines)
+
+
 class Signup(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     email: str
@@ -452,6 +502,23 @@ class OrderIn(BaseModel):
     status: str = "Pending"
     tracking_number: Optional[str] = None
     expected_delivery: Optional[str] = None
+
+
+class OrderUpdate(BaseModel):
+    customer_name: Optional[str] = None
+    customer_email: Optional[str] = None
+    order_number: Optional[str] = None
+    items: Optional[list] = None
+    total: Optional[float] = None
+    currency: Optional[str] = None
+    status: Optional[str] = None
+    tracking_number: Optional[str] = None
+    expected_delivery: Optional[str] = None
+
+
+class TicketUpdate(BaseModel):
+    status: Optional[str] = None
+    priority: Optional[str] = None
 
 
 class ChatIn(BaseModel):
@@ -543,6 +610,7 @@ def create_store(data: StoreCreate, user=Depends(current_user)):
     )
 
 
+# ---------------- products ----------------
 @app.get("/api/stores/{store_id}/products")
 def list_products(store_id: int, user=Depends(current_user)):
     owned_store(user, store_id)
@@ -569,14 +637,35 @@ def add_product(store_id: int, data: ProductIn, user=Depends(current_user)):
         ),
         one=True,
     )
-    index_source(
-        user["id"],
-        store_id,
-        "product",
-        p["id"],
-        f"Product: {p['title']}. Description: {p['description']}. Price: {p['price']} {p['currency']}. Availability: {p['inventory_status']}. Tags: {p['tags']}",
-        {"title": p["title"]},
+    index_source(user["id"], store_id, "product", p["id"], product_text(p), {"title": p["title"]})
+    return p
+
+
+@app.put("/api/stores/{store_id}/products/{product_id}")
+def update_product(store_id: int, product_id: int, data: ProductIn, user=Depends(current_user)):
+    """NEW: edit a product (for example the price). Old embeddings are deleted and new ones created."""
+    owned_store(user, store_id)
+    p = query(
+        """UPDATE products SET title=%s,description=%s,price=%s,currency=%s,inventory_status=%s,image_url=%s,product_url=%s,tags=%s,updated_at=now()
+           WHERE id=%s AND seller_id=%s AND store_id=%s RETURNING *""",
+        (
+            data.title.strip(),
+            data.description,
+            data.price,
+            (data.currency or "USD").upper(),
+            data.inventory_status or "In Stock",
+            data.image_url,
+            data.product_url,
+            data.tags,
+            product_id,
+            user["id"],
+            store_id,
+        ),
+        one=True,
     )
+    if not p:
+        raise HTTPException(404, "Product not found.")
+    index_source(user["id"], store_id, "product", p["id"], product_text(p), {"title": p["title"]})
     return p
 
 
@@ -590,6 +679,7 @@ def delete_product(store_id: int, product_id: int, user=Depends(current_user)):
     return {"success": True}
 
 
+# ---------------- policies ----------------
 @app.get("/api/stores/{store_id}/policies")
 def list_policies(store_id: int, user=Depends(current_user)):
     owned_store(user, store_id)
@@ -608,6 +698,21 @@ def add_policy(store_id: int, data: PolicyIn, user=Depends(current_user)):
     return p
 
 
+@app.put("/api/stores/{store_id}/policies/{policy_id}")
+def update_policy(store_id: int, policy_id: int, data: PolicyIn, user=Depends(current_user)):
+    """NEW: edit a policy and refresh its embeddings."""
+    owned_store(user, store_id)
+    p = query(
+        "UPDATE policies SET title=%s,content=%s,updated_at=now() WHERE id=%s AND seller_id=%s AND store_id=%s RETURNING *",
+        (data.title.strip(), data.content.strip(), policy_id, user["id"], store_id),
+        one=True,
+    )
+    if not p:
+        raise HTTPException(404, "Policy not found.")
+    index_source(user["id"], store_id, "policy", p["id"], f"Policy: {p['title']}. {p['content']}", {"title": p["title"]})
+    return p
+
+
 @app.delete("/api/stores/{store_id}/policies/{policy_id}")
 def delete_policy(store_id: int, policy_id: int, user=Depends(current_user)):
     owned_store(user, store_id)
@@ -616,6 +721,7 @@ def delete_policy(store_id: int, policy_id: int, user=Depends(current_user)):
     return {"success": True}
 
 
+# ---------------- FAQs ----------------
 @app.get("/api/stores/{store_id}/faqs")
 def list_faqs(store_id: int, user=Depends(current_user)):
     owned_store(user, store_id)
@@ -634,6 +740,21 @@ def add_faq(store_id: int, data: FAQIn, user=Depends(current_user)):
     return f
 
 
+@app.put("/api/stores/{store_id}/faqs/{faq_id}")
+def update_faq(store_id: int, faq_id: int, data: FAQIn, user=Depends(current_user)):
+    """NEW: edit a FAQ and refresh its embeddings."""
+    owned_store(user, store_id)
+    f = query(
+        "UPDATE faqs SET question=%s,answer=%s,updated_at=now() WHERE id=%s AND seller_id=%s AND store_id=%s RETURNING *",
+        (data.question.strip(), data.answer.strip(), faq_id, user["id"], store_id),
+        one=True,
+    )
+    if not f:
+        raise HTTPException(404, "FAQ not found.")
+    index_source(user["id"], store_id, "faq", f["id"], f"Question: {f['question']}. Answer: {f['answer']}")
+    return f
+
+
 @app.delete("/api/stores/{store_id}/faqs/{faq_id}")
 def delete_faq(store_id: int, faq_id: int, user=Depends(current_user)):
     owned_store(user, store_id)
@@ -642,6 +763,7 @@ def delete_faq(store_id: int, faq_id: int, user=Depends(current_user)):
     return {"success": True}
 
 
+# ---------------- orders ----------------
 @app.get("/api/stores/{store_id}/orders")
 def list_orders(store_id: int, user=Depends(current_user)):
     owned_store(user, store_id)
@@ -651,7 +773,7 @@ def list_orders(store_id: int, user=Depends(current_user)):
 @app.post("/api/stores/{store_id}/orders")
 def add_order(store_id: int, data: OrderIn, user=Depends(current_user)):
     owned_store(user, store_id)
-    if data.status not in ["Pending", "Processing", "Shipped", "Delivered", "Cancelled"]:
+    if data.status not in ORDER_STATUSES:
         raise HTTPException(400, "Invalid order status.")
     return query(
         """INSERT INTO orders(seller_id,store_id,customer_name,customer_email,order_number,items,total,currency,status,tracking_number,expected_delivery,is_demo)
@@ -666,11 +788,46 @@ def add_order(store_id: int, data: OrderIn, user=Depends(current_user)):
             data.total,
             (data.currency or "USD").upper(),
             data.status,
-            data.tracking_number,
-            data.expected_delivery,
+            data.tracking_number or None,
+            data.expected_delivery or None,
         ),
         one=True,
     )
+
+
+@app.put("/api/stores/{store_id}/orders/{order_id}")
+def update_order(store_id: int, order_id: int, data: OrderUpdate, user=Depends(current_user)):
+    """NEW: change order status, tracking number, delivery date, etc. The chatbot reads the latest values."""
+    owned_store(user, store_id)
+    fields = data.model_dump(exclude_unset=True)
+    if "status" in fields and fields["status"] not in ORDER_STATUSES:
+        raise HTTPException(400, "Invalid order status.")
+    if not fields:
+        raise HTTPException(400, "Nothing to update.")
+    if "customer_email" in fields and fields["customer_email"]:
+        fields["customer_email"] = fields["customer_email"].strip().lower()
+    if "order_number" in fields and fields["order_number"]:
+        fields["order_number"] = fields["order_number"].strip()
+    if "currency" in fields and fields["currency"]:
+        fields["currency"] = fields["currency"].upper()
+    if "expected_delivery" in fields and not fields["expected_delivery"]:
+        fields["expected_delivery"] = None
+    sets, values = [], []
+    for key, val in fields.items():  # keys come from the OrderUpdate model, never from the raw request
+        if key == "items":
+            sets.append("items=%s::jsonb")
+            values.append(json.dumps(val))
+        else:
+            sets.append(f"{key}=%s")
+            values.append(val)
+    row = query(
+        f"UPDATE orders SET {', '.join(sets)}, updated_at=now() WHERE id=%s AND seller_id=%s AND store_id=%s RETURNING *",
+        (*values, order_id, user["id"], store_id),
+        one=True,
+    )
+    if not row:
+        raise HTTPException(404, "Order not found.")
+    return row
 
 
 @app.delete("/api/stores/{store_id}/orders/{order_id}")
@@ -680,14 +837,33 @@ def delete_order(store_id: int, order_id: int, user=Depends(current_user)):
     return {"success": True}
 
 
+# ---------------- tickets ----------------
 @app.get("/api/stores/{store_id}/tickets")
 def list_tickets(store_id: int, user=Depends(current_user)):
     owned_store(user, store_id)
     return query(
-        "SELECT * FROM support_tickets WHERE seller_id=%s AND store_id=%s ORDER BY id DESC",
+        """SELECT * FROM support_tickets WHERE seller_id=%s AND store_id=%s
+           ORDER BY (status='Resolved'), (priority NOT IN ('High','Urgent')), id DESC""",
         (user["id"], store_id),
         all_rows=True,
     )
+
+
+@app.put("/api/stores/{store_id}/tickets/{ticket_id}")
+def update_ticket(store_id: int, ticket_id: int, data: TicketUpdate, user=Depends(current_user)):
+    """NEW: change ticket status (Open / In Progress / Resolved) or priority."""
+    owned_store(user, store_id)
+    if data.status and data.status not in ["Open", "In Progress", "Resolved"]:
+        raise HTTPException(400, "Invalid ticket status.")
+    t = query(
+        """UPDATE support_tickets SET status=COALESCE(%s,status), priority=COALESCE(%s,priority), updated_at=now()
+           WHERE id=%s AND seller_id=%s AND store_id=%s RETURNING *""",
+        (data.status, data.priority, ticket_id, user["id"], store_id),
+        one=True,
+    )
+    if not t:
+        raise HTTPException(404, "Ticket not found.")
+    return t
 
 
 @app.get("/api/stores/{store_id}/analytics")
@@ -706,6 +882,7 @@ def analytics(store_id: int, user=Depends(current_user)):
     )
 
 
+# ---------------- public chat ----------------
 def get_public_store(embed_key):
     store = query("SELECT id,seller_id,name FROM stores WHERE embed_key=%s", (embed_key,), one=True)
     if not store:
@@ -722,54 +899,65 @@ def public_chat(data: ChatIn):
         chat = query("INSERT INTO chats(seller_id,store_id,session_id) VALUES(%s,%s,%s) RETURNING *", (sid, stid, data.session_id), one=True)
     query("INSERT INTO chat_messages(seller_id,store_id,chat_id,role,message) VALUES(%s,%s,%s,'customer',%s)", (sid, stid, chat["id"], data.message))
 
-    if data.order_number or data.customer_email:
-        if not data.order_number or not data.customer_email:
-            answer = "Please provide both your order number and checkout email so I can check your order."
-        else:
-            order = query(
-                """SELECT order_number,items,total,currency,status,tracking_number,expected_delivery
-                   FROM orders WHERE seller_id=%s AND store_id=%s AND order_number=%s AND lower(customer_email)=lower(%s)""",
-                (sid, stid, data.order_number.strip(), data.customer_email.strip()),
-                one=True,
-            )
-            if not order:
-                answer = "No matching order was found for that order number and email."
-            else:
-                answer = (
-                    f"Order {order['order_number']} is currently {order['status']}. "
-                    f"Total: {order['total']} {order['currency']}. "
-                    f"Tracking: {order['tracking_number'] or 'Pending'}."
-                )
-    elif re.search(r"\b(human|person|agent|representative|real support)\b", data.message, re.I):
+    # order number + email may come from the message text itself (or from earlier messages in this same chat)
+    recent = query(
+        "SELECT message FROM chat_messages WHERE chat_id=%s AND role='customer' ORDER BY id DESC LIMIT 6",
+        (chat["id"],),
+        all_rows=True,
+    ) or []
+    joined = " ".join(r["message"] for r in recent)
+    email = (data.customer_email or "").strip().lower() or extract_email(joined)
+    cands = extract_order_candidates(joined)
+    if data.order_number:
+        cands.add(norm_order(data.order_number))
+
+    if HUMAN_RE.search(data.message):
         query("UPDATE chats SET escalated=TRUE,updated_at=now() WHERE id=%s AND seller_id=%s AND store_id=%s", (chat["id"], sid, stid))
         query(
-            "INSERT INTO support_tickets(seller_id,store_id,chat_id,subject,message,priority) VALUES(%s,%s,%s,%s,%s,'High')",
-            (sid, stid, chat["id"], "Customer requested human support", data.message),
+            "INSERT INTO support_tickets(seller_id,store_id,chat_id,customer_email,subject,message,priority) VALUES(%s,%s,%s,%s,%s,%s,'High')",
+            (sid, stid, chat["id"], email or "", "Customer requested human support", data.message),
         )
         answer = "I’ve escalated your message to our support team. A specialist will reply shortly."
     else:
-        context = retrieve_context(sid, stid, data.message)
-        fb_text = fallback_store_answer(sid, stid, data.message)
-        facts_parts = []
-        if context:
-            facts_parts.extend([r["chunk_text"] for r in context if r.get("chunk_text")])
-        if fb_text and fb_text not in "\n\n".join(facts_parts):
-            facts_parts.append(fb_text)
-
-        if not facts_parts:
-            answer = "I don’t have enough information to answer that yet."
-        elif not GEMINI_API_KEY:
-            answer = "\n\n".join(facts_parts)
-        else:
-            context_text = "\n\n".join(facts_parts)
-            prompt = (
-                "You are a helpful, polite ecommerce store support assistant. "
-                "Answer clearly and concisely using ONLY the store facts below. "
-                "Do not include technical notes or internal tags.\n\n"
-                f"STORE FACTS:\n{context_text}\n\nCUSTOMER QUESTION: {data.message}"
+        order = None
+        if email and cands:
+            order = query(
+                """SELECT order_number,items,total,currency,status,tracking_number,expected_delivery
+                   FROM orders WHERE seller_id=%s AND store_id=%s AND lower(customer_email)=%s
+                   AND lower(regexp_replace(order_number,'^#','')) = ANY(%s) LIMIT 1""",
+                (sid, stid, email, list(cands)),
+                one=True,
             )
-            ai_answer = generate_ai_reply(prompt)
-            answer = ai_answer or "\n\n".join(facts_parts)
+        order_context = bool(ORDER_WORD_RE.search(joined))
+        if order:
+            answer = format_order(order)
+        elif (ORDER_WORD_RE.search(data.message) and STATUS_RE.search(data.message)) or (email and order_context) or data.order_number:
+            answer = SECURITY_MSG
+        else:
+            context = retrieve_context(sid, stid, data.message)
+            fb_text = fallback_store_answer(sid, stid, data.message)
+            facts_parts = []
+            if context:
+                facts_parts.extend([r["chunk_text"] for r in context if r.get("chunk_text")])
+            if fb_text and fb_text not in "\n\n".join(facts_parts):
+                facts_parts.append(fb_text)
+
+            if not facts_parts:
+                answer = NO_INFO
+            elif not GEMINI_API_KEY:
+                answer = "\n\n".join(facts_parts)
+            else:
+                context_text = "\n\n".join(facts_parts)
+                prompt = (
+                    "You are a helpful, polite ecommerce store support assistant. "
+                    "Answer clearly and concisely using ONLY the store facts below. "
+                    f"If the facts do not contain the answer, reply exactly: {NO_INFO} "
+                    "Never invent prices, policies or order details. "
+                    "Do not include technical notes or internal tags.\n\n"
+                    f"STORE FACTS:\n{context_text}\n\nCUSTOMER QUESTION: {data.message}"
+                )
+                ai_answer = generate_ai_reply(prompt)
+                answer = ai_answer or "\n\n".join(facts_parts)
 
     query("INSERT INTO chat_messages(seller_id,store_id,chat_id,role,message) VALUES(%s,%s,%s,'assistant',%s)", (sid, stid, chat["id"], answer))
     query("UPDATE chats SET updated_at=now() WHERE id=%s", (chat["id"],))
@@ -799,20 +987,28 @@ def widget(store_key: str):
     input:focus {{ border-color: #4f46e5; }}
     button {{ background: #4f46e5; color: #fff; border: 0; padding: 10px 16px; border-radius: 10px; font-weight: 600; cursor: pointer; }}
     button:hover {{ background: #4338ca; }}
+    .human {{ width: calc(100% - 24px); margin: 0 12px 12px; background: #eef2ff; color: #4338ca; border: 1px solid #c7d2fe; }}
+    .human:hover {{ background: #e0e7ff; }}
   </style>
 </head>
 <body>
   <div class="box">
     <header><span><span class="dot"></span>{safe_name} AI Support</span></header>
-    <div id="msgs"><div class="m a">Hi! Ask me about products, policies, FAQs, or order status.</div></div>
+    <div id="msgs"><div class="m a">Hi! Ask me about products, policies, FAQs, or your order. For order status, send your order number and the email you used at checkout.</div></div>
     <form id="f">
       <input id="inp" placeholder="Type your question..." autocomplete="off" required />
       <button type="submit">Send</button>
     </form>
+    <button class="human" id="hb" type="button">Talk to human</button>
   </div>
   <script>
     const STORE_KEY = {json.dumps(safe_key)};
-    const SID = "w_" + Math.random().toString(36).slice(2, 10);
+    let SID = null;
+    try {{ SID = localStorage.getItem("sid_" + STORE_KEY); }} catch (e) {{}}
+    if (!SID) {{
+      SID = "w_" + Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
+      try {{ localStorage.setItem("sid_" + STORE_KEY, SID); }} catch (e) {{}}
+    }}
     const msgs = document.getElementById("msgs");
     const form = document.getElementById("f");
     const inp = document.getElementById("inp");
@@ -823,12 +1019,8 @@ def widget(store_key: str):
       msgs.appendChild(d);
       msgs.scrollTop = msgs.scrollHeight;
     }}
-    form.addEventListener("submit", async (e) => {{
-      e.preventDefault();
-      const q = inp.value.trim();
-      if (!q) return;
+    async function send(q) {{
       addMsg(q, "u");
-      inp.value = "";
       try {{
         const r = await fetch("/api/chat", {{
           method: "POST",
@@ -840,7 +1032,15 @@ def widget(store_key: str):
       }} catch (err) {{
         addMsg("Network error. Please try again.", "a");
       }}
+    }}
+    form.addEventListener("submit", (e) => {{
+      e.preventDefault();
+      const q = inp.value.trim();
+      if (!q) return;
+      inp.value = "";
+      send(q);
     }});
+    document.getElementById("hb").addEventListener("click", () => send("I want to talk to a human agent"));
   </script>
 </body>
 </html>""")
