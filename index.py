@@ -31,7 +31,7 @@ def _clean_env(key: str, default: str = "") -> str:
 
 DATABASE_URL = _clean_env("DATABASE_URL")
 GEMINI_API_KEY = _clean_env("GEMINI_API_KEY")
-CHAT_MODEL = _clean_env("GEMINI_CHAT_MODEL") or "gemini-2.5-flash-lite"
+CHAT_MODEL = _clean_env("GEMINI_CHAT_MODEL") or "gemini-3.5-flash-lite"
 EMBED_MODEL = _clean_env("GEMINI_EMBED_MODEL") or "gemini-embedding-001"
 JWT_SECRET = _clean_env("JWT_SECRET")
 APP_URL = _clean_env("APP_URL").rstrip("/")
@@ -43,12 +43,9 @@ CANDIDATE_CHAT_MODELS = list(
             m
             for m in [
                 _clean_env("GEMINI_CHAT_MODEL"),
-                "gemini-2.5-flash-lite",
-                "gemini-2.5-flash",
-                "gemini-2.0-flash-lite",
-                "gemini-2.0-flash",
-                "gemini-1.5-flash-8b",
-                "gemini-1.5-flash",
+                            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
+
             ]
             if m
         ]
