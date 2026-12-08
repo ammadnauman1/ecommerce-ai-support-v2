@@ -280,7 +280,8 @@ def generate_ai_reply(prompt: str) -> Optional[str]:
             text = (getattr(response, "text", None) or "").strip()
             if text:
                 return text
-        except Exception:
+        except Exception as exc:
+            print(f"Gemini error ({model_name}): {exc}", flush=True)
             continue
     return None
 
@@ -1038,6 +1039,717 @@ def widget(store_key: str):
       send(q);
     }});
     document.getElementById("hb").addEventListener("click", () => send("I want to talk to a human agent"));
+  </script>
+</body>
+</html>""")
+
+
+# ---------------- seller dashboard ----------------
+@app.get("/", response_class=HTMLResponse)
+def dashboard_ui():
+    return HTMLResponse("""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PulseCart AI — Ecommerce Knowledge & Support Studio</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-subtle: #f1f5f9;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --border: #e2e8f0;
+      --primary: #4f46e5;
+      --primary-hover: #4338ca;
+      --primary-soft: #eef2ff;
+      --sidebar-bg: #0f172a;
+      --sidebar-ink: #cbd5e1;
+      --success-bg: #dcfce7;
+      --success-ink: #166534;
+      --danger-bg: #fee2e2;
+      --danger-ink: #991b1b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+    }
+    .app-shell { display: flex; min-height: 100vh; }
+    .sidebar {
+      width: 248px;
+      background: var(--sidebar-bg);
+      color: var(--sidebar-ink);
+      display: flex;
+      flex-direction: column;
+      padding: 20px 14px;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 10px 18px;
+      color: #fff;
+      font-weight: 700;
+      font-size: 16px;
+      border-bottom: 1px solid rgba(255,255,255,.08);
+      margin-bottom: 8px;
+    }
+    .brand-badge {
+      width: 32px; height: 32px; border-radius: 10px;
+      background: linear-gradient(135deg, #4f46e5, #06b6d4);
+      display: grid; place-items: center; font-weight: 800; color: #fff;
+    }
+    .nav-btn {
+      width: 100%; text-align: left; background: transparent; border: 0;
+      color: var(--sidebar-ink); padding: 10px 12px; border-radius: 10px;
+      font-size: 14px; font-weight: 500; cursor: pointer; transition: .15s;
+    }
+    .nav-btn:hover { background: rgba(255,255,255,.06); color: #fff; }
+    .nav-btn.active { background: var(--primary); color: #fff; font-weight: 600; }
+    .main-area { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+    .topbar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .topbar-left h1 { margin: 0; font-size: 18px; font-weight: 700; }
+    .topbar-left p { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
+    .topbar-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .content { padding: 24px; max-width: 1120px; width: 100%; margin: 0 auto; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px;
+      box-shadow: 0 1px 3px rgba(15,23,42,.05);
+      margin-bottom: 20px;
+    }
+    .card h2 { margin: 0 0 14px; font-size: 16px; font-weight: 700; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+    .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .stat-box {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+    }
+    .stat-label { font-size: 12px; color: var(--muted); font-weight: 500; }
+    .stat-val { font-size: 22px; font-weight: 700; margin-top: 4px; color: var(--ink); }
+    label { display: block; font-size: 12.5px; font-weight: 600; color: #334155; margin-bottom: 6px; }
+    input, textarea, select {
+      width: 100%; padding: 10px 12px; border: 1px solid #cbd5e1;
+      border-radius: 10px; font-size: 14px; background: #fff; color: var(--ink);
+      outline: none; transition: .15s;
+    }
+    input:focus, textarea:focus, select:focus {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(79,70,229,.12);
+    }
+    textarea { min-height: 88px; resize: vertical; }
+    .btn {
+      background: var(--primary); color: #fff; border: 0; padding: 10px 18px;
+      border-radius: 10px; font-weight: 600; font-size: 14px; cursor: pointer;
+      transition: .15s; display: inline-flex; align-items: center; gap: 6px;
+    }
+    .btn:hover:not(:disabled) { background: var(--primary-hover); }
+    .btn:disabled { opacity: .6; cursor: not-allowed; }
+    .btn-ghost {
+      background: var(--surface-subtle); color: var(--ink); border: 1px solid var(--border);
+      padding: 8px 14px; border-radius: 10px; font-weight: 600; font-size: 13px; cursor: pointer;
+    }
+    .btn-danger {
+      background: var(--danger-bg); color: var(--danger-ink); border: 0;
+      padding: 6px 10px; border-radius: 8px; font-weight: 600; font-size: 12px; cursor: pointer;
+    }
+    .toast {
+      padding: 12px 16px; border-radius: 12px; font-size: 13.5px; font-weight: 500;
+      margin-bottom: 16px; display: none;
+    }
+    .toast.ok { display: block; background: var(--success-bg); color: var(--success-ink); border: 1px solid #86efac; }
+    .toast.err { display: block; background: var(--danger-bg); color: var(--danger-ink); border: 1px solid #fca5a5; }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td { text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; background: var(--surface-subtle); }
+    .pill {
+      display: inline-block; padding: 3px 9px; border-radius: 999px;
+      font-size: 12px; font-weight: 600; background: var(--primary-soft); color: var(--primary);
+    }
+    .auth-card { max-width: 440px; margin: 48px auto; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+    .tab-btn {
+      flex: 1; padding: 9px; border-radius: 10px; border: 1px solid var(--border);
+      background: var(--surface-subtle); font-weight: 600; cursor: pointer;
+    }
+    .tab-btn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+    .hidden { display: none !important; }
+    code { background: var(--surface-subtle); padding: 2px 6px; border-radius: 6px; font-size: 12.5px; }
+  </style>
+</head>
+<body>
+  <div id="authView" class="content">
+    <div class="card auth-card">
+      <div class="brand" style="color:var(--ink); border-bottom-color:var(--border); padding-left:0;">
+        <div class="brand-badge">P</div>
+        <span>PulseCart AI Workspace</span>
+      </div>
+      <div id="authToast" class="toast"></div>
+      <div class="tabs">
+        <button type="button" id="tabLogin" class="tab-btn active" onclick="switchAuthTab('login')">Log In</button>
+        <button type="button" id="tabSignup" class="tab-btn" onclick="switchAuthTab('signup')">Create Account</button>
+      </div>
+      <form id="loginForm" onsubmit="handleLogin(event)">
+        <div style="margin-bottom:12px;">
+          <label>Email</label>
+          <input type="email" id="loginEmail" required placeholder="seller@store.com" />
+        </div>
+        <div style="margin-bottom:16px;">
+          <label>Password</label>
+          <input type="password" id="loginPassword" required placeholder="••••••••" />
+        </div>
+        <button type="submit" class="btn" style="width:100%; justify-content:center;">Sign In to Workspace</button>
+      </form>
+      <form id="signupForm" class="hidden" onsubmit="handleSignup(event)">
+        <div style="margin-bottom:12px;">
+          <label>Your Name</label>
+          <input type="text" id="signupName" required placeholder="Your Name" />
+        </div>
+        <div style="margin-bottom:12px;">
+          <label>Email</label>
+          <input type="email" id="signupEmail" required placeholder="seller@store.com" />
+        </div>
+        <div style="margin-bottom:12px;">
+          <label>Store Name</label>
+          <input type="text" id="signupStore" value="My Store" required />
+        </div>
+        <div style="margin-bottom:16px;">
+          <label>Password (min 8 chars)</label>
+          <input type="password" id="signupPassword" minlength="8" required placeholder="Create a strong password" />
+        </div>
+        <button type="submit" class="btn" style="width:100%; justify-content:center;">Create Account & Store</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="appView" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-badge">P</div>
+        <span>PulseCart AI</span>
+      </div>
+      <button class="nav-btn active" data-sec="overview" onclick="openSection('overview', this)">Overview</button>
+      <button class="nav-btn" data-sec="products" onclick="openSection('products', this)">Products</button>
+      <button class="nav-btn" data-sec="policies" onclick="openSection('policies', this)">Policies</button>
+      <button class="nav-btn" data-sec="faqs" onclick="openSection('faqs', this)">FAQs</button>
+      <button class="nav-btn" data-sec="orders" onclick="openSection('orders', this)">Orders</button>
+      <button class="nav-btn" data-sec="tickets" onclick="openSection('tickets', this)">Support Tickets</button>
+      <button class="nav-btn" data-sec="widget" onclick="openSection('widget', this)">Chat Widget</button>
+    </aside>
+
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1>Seller Workspace</h1>
+          <p id="sellerMeta">Loading account...</p>
+        </div>
+        <div class="topbar-right">
+          <div style="min-width:200px;">
+            <select id="storeSelect" onchange="onStoreChange()"></select>
+          </div>
+          <button class="btn-ghost" onclick="openNewStorePrompt()">+ Add Store</button>
+          <button class="btn-ghost" onclick="logout()">Log Out</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <div id="toast" class="toast"></div>
+
+        <section id="sec-overview" class="sec">
+          <div class="stats-grid" id="statsGrid"></div>
+          <div class="card">
+            <h2>Quick Knowledge & Support Status</h2>
+            <p style="color:var(--muted); margin:0; line-height:1.6;">
+              Add <strong>Products</strong>, <strong>Policies</strong>, <strong>FAQs</strong>, and <strong>Orders</strong>. Saved store facts power the customer AI chat widget.
+            </p>
+          </div>
+        </section>
+
+        <section id="sec-products" class="sec hidden">
+          <div class="card">
+            <h2>Add Product</h2>
+            <form id="productForm" onsubmit="saveProduct(event)">
+              <div class="grid-2">
+                <div>
+                  <label>Title</label>
+                  <input id="pTitle" required placeholder="Blue Cotton T-Shirt" />
+                </div>
+                <div>
+                  <label>Price</label>
+                  <input id="pPrice" type="number" step="0.01" placeholder="25.00" />
+                </div>
+                <div>
+                  <label>Currency</label>
+                  <input id="pCurrency" value="USD" placeholder="USD / PKR" />
+                </div>
+                <div>
+                  <label>Inventory Status</label>
+                  <input id="pInventory" value="In Stock" placeholder="In Stock / 10 in stock" />
+                </div>
+              </div>
+              <div style="margin-top:12px;">
+                <label>Description</label>
+                <textarea id="pDesc" placeholder="Product details, sizing, material, features..."></textarea>
+              </div>
+              <div style="margin-top:14px;">
+                <button type="submit" id="pSaveBtn" class="btn">Save Product</button>
+              </div>
+            </form>
+          </div>
+          <div class="card">
+            <h2>Saved Products</h2>
+            <div id="productsList">No records yet.</div>
+          </div>
+        </section>
+
+        <section id="sec-policies" class="sec hidden">
+          <div class="card">
+            <h2>Add Store Policy</h2>
+            <form id="policyForm" onsubmit="savePolicy(event)">
+              <div style="margin-bottom:12px;">
+                <label>Policy Title</label>
+                <input id="polTitle" required placeholder="Shipping & Return Policy" />
+              </div>
+              <div style="margin-bottom:14px;">
+                <label>Policy Details</label>
+                <textarea id="polContent" required placeholder="Delivery timelines, return window, refund rules..."></textarea>
+              </div>
+              <button type="submit" id="polSaveBtn" class="btn">Save Policy</button>
+            </form>
+          </div>
+          <div class="card">
+            <h2>Saved Policies</h2>
+            <div id="policiesList">No records yet.</div>
+          </div>
+        </section>
+
+        <section id="sec-faqs" class="sec hidden">
+          <div class="card">
+            <h2>Add FAQ</h2>
+            <form id="faqForm" onsubmit="saveFaq(event)">
+              <div style="margin-bottom:12px;">
+                <label>Question</label>
+                <input id="faqQ" required placeholder="Do you offer cash on delivery?" />
+              </div>
+              <div style="margin-bottom:14px;">
+                <label>Answer</label>
+                <textarea id="faqA" required placeholder="Yes, cash on delivery is available on eligible orders."></textarea>
+              </div>
+              <button type="submit" id="faqSaveBtn" class="btn">Save FAQ</button>
+            </form>
+          </div>
+          <div class="card">
+            <h2>Saved FAQs</h2>
+            <div id="faqsList">No records yet.</div>
+          </div>
+        </section>
+
+        <section id="sec-orders" class="sec hidden">
+          <div class="card">
+            <h2>Add Order</h2>
+            <form id="orderForm" onsubmit="saveOrder(event)">
+              <div class="grid-2">
+                <div>
+                  <label>Order Number</label>
+                  <input id="oNum" required placeholder="ORD-1001" />
+                </div>
+                <div>
+                  <label>Customer Email</label>
+                  <input id="oEmail" type="email" required placeholder="buyer@example.com" />
+                </div>
+                <div>
+                  <label>Total</label>
+                  <input id="oTotal" type="number" step="0.01" value="0" />
+                </div>
+                <div>
+                  <label>Status</label>
+                  <select id="oStatus">
+                    <option value="Pending">Pending</option>
+                    <option value="Processing">Processing</option>
+                    <option value="Shipped">Shipped</option>
+                    <option value="Delivered">Delivered</option>
+                    <option value="Cancelled">Cancelled</option>
+                  </select>
+                </div>
+              </div>
+              <div style="margin-top:14px;">
+                <button type="submit" id="oSaveBtn" class="btn">Save Order</button>
+              </div>
+            </form>
+          </div>
+          <div class="card">
+            <h2>Saved Orders</h2>
+            <div id="ordersList">No records yet.</div>
+          </div>
+        </section>
+
+        <section id="sec-tickets" class="sec hidden">
+          <div class="card">
+            <h2>Escalated Support Tickets</h2>
+            <div id="ticketsList">No records yet.</div>
+          </div>
+        </section>
+
+        <section id="sec-widget" class="sec hidden">
+          <div class="card">
+            <h2>Embeddable Customer Chat Widget</h2>
+            <p style="color:var(--muted);">Embed this iframe on any storefront:</p>
+            <pre style="background:var(--surface-subtle); padding:12px; border-radius:10px; overflow:auto;"><code id="embedSnippet"></code></pre>
+            <div style="margin-top:16px;">
+              <iframe id="widgetPreview" style="width:100%; max-width:420px; height:580px; border:0; border-radius:16px;"></iframe>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script>
+    let token = localStorage.getItem("token") || "";
+    let stores = [];
+    let activeStoreId = null;
+
+    function showToast(msg, isErr = false, targetId = "toast") {
+      const el = document.getElementById(targetId);
+      el.textContent = msg;
+      el.className = "toast " + (isErr ? "err" : "ok");
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.className = "toast"; }, 4500);
+    }
+
+    function switchAuthTab(tab) {
+      document.getElementById("tabLogin").classList.toggle("active", tab === "login");
+      document.getElementById("tabSignup").classList.toggle("active", tab === "signup");
+      document.getElementById("loginForm").classList.toggle("hidden", tab !== "login");
+      document.getElementById("signupForm").classList.toggle("hidden", tab !== "signup");
+    }
+
+    async function api(path, opts = {}) {
+      const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+      if (token) headers["Authorization"] = "Bearer " + token;
+      const res = await fetch(path, Object.assign({}, opts, { headers }));
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 401) logout(false);
+        throw new Error(data.detail || data.message || ("Request failed (" + res.status + ")"));
+      }
+      return data;
+    }
+
+    async function handleLogin(e) {
+      e.preventDefault();
+      try {
+        const data = await api("/api/auth/login", {
+          method: "POST",
+          body: JSON.stringify({
+            email: document.getElementById("loginEmail").value,
+            password: document.getElementById("loginPassword").value
+          })
+        });
+        token = data.token;
+        localStorage.setItem("token", token);
+        await bootApp();
+      } catch (err) {
+        showToast(err.message, true, "authToast");
+      }
+    }
+
+    async function handleSignup(e) {
+      e.preventDefault();
+      try {
+        const data = await api("/api/auth/signup", {
+          method: "POST",
+          body: JSON.stringify({
+            name: document.getElementById("signupName").value,
+            email: document.getElementById("signupEmail").value,
+            store_name: document.getElementById("signupStore").value,
+            password: document.getElementById("signupPassword").value
+          })
+        });
+        token = data.token;
+        localStorage.setItem("token", token);
+        await bootApp();
+      } catch (err) {
+        showToast(err.message, true, "authToast");
+      }
+    }
+
+    function logout(notify = true) {
+      token = "";
+      localStorage.removeItem("token");
+      document.getElementById("appView").classList.add("hidden");
+      document.getElementById("authView").classList.remove("hidden");
+      if (notify) showToast("Logged out.", false, "authToast");
+    }
+
+    async function bootApp() {
+      if (!token) {
+        document.getElementById("authView").classList.remove("hidden");
+        document.getElementById("appView").classList.add("hidden");
+        return;
+      }
+      try {
+        const meData = await api("/api/me");
+        document.getElementById("authView").classList.add("hidden");
+        document.getElementById("appView").classList.remove("hidden");
+        document.getElementById("sellerMeta").textContent = meData.seller.name + " · " + meData.seller.email;
+        stores = meData.stores || [];
+        const sel = document.getElementById("storeSelect");
+        sel.innerHTML = stores.map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join("");
+        activeStoreId = stores.length ? stores[0].id : null;
+        if (activeStoreId) await refreshAll();
+      } catch (err) {
+        logout(false);
+        showToast(err.message, true, "authToast");
+      }
+    }
+
+    async function onStoreChange() {
+      activeStoreId = Number(document.getElementById("storeSelect").value);
+      await refreshAll();
+    }
+
+    async function openNewStorePrompt() {
+      const name = prompt("Enter new store name:");
+      if (!name) return;
+      try {
+        const st = await api("/api/stores", { method: "POST", body: JSON.stringify({ name }) });
+        stores.push(st);
+        const sel = document.getElementById("storeSelect");
+        sel.innerHTML = stores.map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join("");
+        sel.value = st.id;
+        activeStoreId = st.id;
+        showToast("Store created!");
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    function openSection(sec, btn) {
+      document.querySelectorAll(".sec").forEach(el => el.classList.add("hidden"));
+      document.getElementById("sec-" + sec).classList.remove("hidden");
+      document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
+      if (btn) btn.classList.add("active");
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? "").replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
+    }
+
+    async function refreshAll() {
+      if (!activeStoreId) return;
+      await Promise.all([loadStats(), loadProducts(), loadPolicies(), loadFaqs(), loadOrders(), loadTickets()]);
+      const st = stores.find(s => Number(s.id) === Number(activeStoreId));
+      if (st) {
+        const url = `${location.origin}/api/widget/${st.embed_key}`;
+        document.getElementById("embedSnippet").textContent = `<iframe src="${url}" width="400" height="580" style="border:0;border-radius:16px;"></iframe>`;
+        document.getElementById("widgetPreview").src = url;
+      }
+    }
+
+    async function loadStats() {
+      const st = await api(`/api/stores/${activeStoreId}/analytics`);
+      document.getElementById("statsGrid").innerHTML = [
+        ["Products", st.products],
+        ["Policies", st.policies],
+        ["FAQs", st.faqs],
+        ["Orders", st.orders],
+        ["Chats", st.chats],
+        ["Open Tickets", st.open_tickets]
+      ].map(([k, v]) => `<div class="stat-box"><div class="stat-label">${k}</div><div class="stat-val">${v ?? 0}</div></div>`).join("");
+    }
+
+    async function loadProducts() {
+      const rows = await api(`/api/stores/${activeStoreId}/products`);
+      const box = document.getElementById("productsList");
+      if (!rows.length) { box.textContent = "No records yet."; return; }
+      box.innerHTML = `<table><thead><tr><th>Title</th><th>Price</th><th>Stock</th><th>Action</th></tr></thead><tbody>` +
+        rows.map(r => `<tr>
+          <td><strong>${escapeHtml(r.title)}</strong><br><span style="color:var(--muted);font-size:12px;">${escapeHtml(r.description)}</span></td>
+          <td>${r.price ?? "-"} ${escapeHtml(r.currency || "")}</td>
+          <td><span class="pill">${escapeHtml(r.inventory_status || "")}</span></td>
+          <td><button class="btn-danger" onclick="delItem('products', ${r.id})">Delete</button></td>
+        </tr>`).join("") + `</tbody></table>`;
+    }
+
+    async function saveProduct(e) {
+      e.preventDefault();
+      const btn = document.getElementById("pSaveBtn");
+      btn.disabled = true; btn.textContent = "Saving...";
+      try {
+        const rawPrice = document.getElementById("pPrice").value;
+        await api(`/api/stores/${activeStoreId}/products`, {
+          method: "POST",
+          body: JSON.stringify({
+            title: document.getElementById("pTitle").value,
+            price: rawPrice === "" ? null : Number(rawPrice),
+            currency: document.getElementById("pCurrency").value || "USD",
+            inventory_status: document.getElementById("pInventory").value || "In Stock",
+            description: document.getElementById("pDesc").value
+          })
+        });
+        document.getElementById("productForm").reset();
+        document.getElementById("pCurrency").value = "USD";
+        document.getElementById("pInventory").value = "In Stock";
+        showToast("Product saved!");
+        await Promise.all([loadProducts(), loadStats()]);
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false; btn.textContent = "Save Product";
+      }
+    }
+
+    async function loadPolicies() {
+      const rows = await api(`/api/stores/${activeStoreId}/policies`);
+      const box = document.getElementById("policiesList");
+      if (!rows.length) { box.textContent = "No records yet."; return; }
+      box.innerHTML = `<table><thead><tr><th>Title</th><th>Details</th><th>Action</th></tr></thead><tbody>` +
+        rows.map(r => `<tr>
+          <td><strong>${escapeHtml(r.title)}</strong></td>
+          <td>${escapeHtml(r.content)}</td>
+          <td><button class="btn-danger" onclick="delItem('policies', ${r.id})">Delete</button></td>
+        </tr>`).join("") + `</tbody></table>`;
+    }
+
+    async function savePolicy(e) {
+      e.preventDefault();
+      const btn = document.getElementById("polSaveBtn");
+      btn.disabled = true; btn.textContent = "Saving...";
+      try {
+        await api(`/api/stores/${activeStoreId}/policies`, {
+          method: "POST",
+          body: JSON.stringify({
+            title: document.getElementById("polTitle").value,
+            content: document.getElementById("polContent").value
+          })
+        });
+        document.getElementById("policyForm").reset();
+        showToast("Policy saved!");
+        await Promise.all([loadPolicies(), loadStats()]);
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false; btn.textContent = "Save Policy";
+      }
+    }
+
+    async function loadFaqs() {
+      const rows = await api(`/api/stores/${activeStoreId}/faqs`);
+      const box = document.getElementById("faqsList");
+      if (!rows.length) { box.textContent = "No records yet."; return; }
+      box.innerHTML = `<table><thead><tr><th>Question</th><th>Answer</th><th>Action</th></tr></thead><tbody>` +
+        rows.map(r => `<tr>
+          <td><strong>${escapeHtml(r.question)}</strong></td>
+          <td>${escapeHtml(r.answer)}</td>
+          <td><button class="btn-danger" onclick="delItem('faqs', ${r.id})">Delete</button></td>
+        </tr>`).join("") + `</tbody></table>`;
+    }
+
+    async function saveFaq(e) {
+      e.preventDefault();
+      const btn = document.getElementById("faqSaveBtn");
+      btn.disabled = true; btn.textContent = "Saving...";
+      try {
+        await api(`/api/stores/${activeStoreId}/faqs`, {
+          method: "POST",
+          body: JSON.stringify({
+            question: document.getElementById("faqQ").value,
+            answer: document.getElementById("faqA").value
+          })
+        });
+        document.getElementById("faqForm").reset();
+        showToast("FAQ saved!");
+        await Promise.all([loadFaqs(), loadStats()]);
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false; btn.textContent = "Save FAQ";
+      }
+    }
+
+    async function loadOrders() {
+      const rows = await api(`/api/stores/${activeStoreId}/orders`);
+      const box = document.getElementById("ordersList");
+      if (!rows.length) { box.textContent = "No records yet."; return; }
+      box.innerHTML = `<table><thead><tr><th>Order #</th><th>Customer</th><th>Total</th><th>Status</th><th>Action</th></tr></thead><tbody>` +
+        rows.map(r => `<tr>
+          <td><strong>${escapeHtml(r.order_number)}</strong></td>
+          <td>${escapeHtml(r.customer_email)}</td>
+          <td>${r.total ?? 0} ${escapeHtml(r.currency || "")}</td>
+          <td><span class="pill">${escapeHtml(r.status)}</span></td>
+          <td><button class="btn-danger" onclick="delItem('orders', ${r.id})">Delete</button></td>
+        </tr>`).join("") + `</tbody></table>`;
+    }
+
+    async function saveOrder(e) {
+      e.preventDefault();
+      const btn = document.getElementById("oSaveBtn");
+      btn.disabled = true; btn.textContent = "Saving...";
+      try {
+        await api(`/api/stores/${activeStoreId}/orders`, {
+          method: "POST",
+          body: JSON.stringify({
+            order_number: document.getElementById("oNum").value,
+            customer_email: document.getElementById("oEmail").value,
+            total: Number(document.getElementById("oTotal").value || 0),
+            status: document.getElementById("oStatus").value
+          })
+        });
+        document.getElementById("orderForm").reset();
+        showToast("Order saved!");
+        await Promise.all([loadOrders(), loadStats()]);
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false; btn.textContent = "Save Order";
+      }
+    }
+
+    async function loadTickets() {
+      const rows = await api(`/api/stores/${activeStoreId}/tickets`);
+      const box = document.getElementById("ticketsList");
+      if (!rows.length) { box.textContent = "No records yet."; return; }
+      box.innerHTML = `<table><thead><tr><th>Subject</th><th>Message</th><th>Priority</th><th>Status</th></tr></thead><tbody>` +
+        rows.map(r => `<tr>
+          <td><strong>${escapeHtml(r.subject)}</strong></td>
+          <td>${escapeHtml(r.message)}</td>
+          <td>${escapeHtml(r.priority)}</td>
+          <td><span class="pill">${escapeHtml(r.status)}</span></td>
+        </tr>`).join("") + `</tbody></table>`;
+    }
+
+    async function delItem(type, id) {
+      try {
+        await api(`/api/stores/${activeStoreId}/${type}/${id}`, { method: "DELETE" });
+        showToast("Deleted.");
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    bootApp();
   </script>
 </body>
 </html>""")
