@@ -56,8 +56,7 @@ def db_pool():
             pool = ConnectionPool(
                 conninfo=DATABASE_URL, min_size=1, max_size=5, open=True,
                 kwargs={"autocommit": True, "row_factory": dict_row,
-                        "prepare_threshold": None,
-                        "sslmode": "require"}
+                        "prepare_threshold": None}
             )
         except Exception as exc:
             _pool_error = str(exc)
@@ -629,6 +628,49 @@ def set_shopify_domain(store_id:int,data:ShopifyDomain,user=Depends(current_user
         raise HTTPException(400,"Enter a valid shop-name.myshopify.com domain.")
     query("UPDATE stores SET domain=%s WHERE id=%s AND seller_id=%s",(domain,store_id,user["id"]))
     return {"success":True}
+
+
+
+@app.put("/api/stores/{store_id}/faqs/{faq_id}")
+def update_faq(store_id:int,faq_id:int,data:FAQIn,user=Depends(current_user)):
+    owned_store(user,store_id)
+    f=query("""UPDATE faqs SET question=%s,answer=%s,updated_at=now()
+      WHERE id=%s AND seller_id=%s AND store_id=%s RETURNING *""",
+      (data.question,data.answer,faq_id,user["id"],store_id),one=True)
+    if not f: raise HTTPException(404,"FAQ not found.")
+    index_source(user["id"],store_id,"faq",f["id"],f"Question: {f['question']}. Answer: {f['answer']}")
+    return f
+
+@app.post("/api/stores/{store_id}/reindex")
+def reindex_store(store_id:int,user=Depends(current_user)):
+    owned_store(user,store_id)
+    products=query("SELECT * FROM products WHERE seller_id=%s AND store_id=%s",(user["id"],store_id),all_rows=True)
+    policies=query("SELECT * FROM policies WHERE seller_id=%s AND store_id=%s",(user["id"],store_id),all_rows=True)
+    faqs=query("SELECT * FROM faqs WHERE seller_id=%s AND store_id=%s",(user["id"],store_id),all_rows=True)
+    count=0
+    for p in products:
+        index_source(user["id"],store_id,"product",p["id"],f"Product: {p['title']}. Description: {p['description']}. Price: {p['price']} {p['currency']}. Availability: {p['inventory_status']}. Tags: {p['tags']}")
+        count+=1
+    for p in policies:
+        index_source(user["id"],store_id,"policy",p["id"],f"Policy: {p['title']}. {p['content']}")
+        count+=1
+    for f in faqs:
+        index_source(user["id"],store_id,"faq",f["id"],f"Question: {f['question']}. Answer: {f['answer']}")
+        count+=1
+    return {"success":True,"sources_indexed":count}
+
+@app.get("/api/admin/dashboard")
+def admin_dashboard(x_admin_key:Optional[str]=Header(None)):
+    if not ADMIN_API_KEY or not x_admin_key or not hmac.compare_digest(ADMIN_API_KEY,x_admin_key):
+        raise HTTPException(401,"Admin access denied.")
+    metrics=query("""SELECT (SELECT count(*) FROM sellers) total_sellers,
+      (SELECT count(*) FROM stores WHERE shop_domain IS NOT NULL) connected_stores,
+      (SELECT count(*) FROM products) total_products,(SELECT count(*) FROM policies) total_policies,
+      (SELECT count(*) FROM orders) total_orders,(SELECT count(*) FROM chats) total_chats,
+      (SELECT count(*) FROM chats WHERE escalated=TRUE) escalated_chats,
+      (SELECT count(*) FROM support_tickets WHERE status='Resolved') resolved_tickets""",one=True)
+    recent=query("SELECT id,store_id,session_id,status,escalated,updated_at FROM chats ORDER BY updated_at DESC LIMIT 10",all_rows=True)
+    return {"metrics":metrics,"recent_conversations":recent}
 
 # Shopify OAuth and signed webhooks
 @app.get("/api/shopify/connect/{store_id}")
