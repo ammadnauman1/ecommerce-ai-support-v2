@@ -1,0 +1,112 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Seller dashboard</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;600;800&display=swap" rel="stylesheet"><link rel="stylesheet" href="/style.css"></head>
+<body><div id="root"></div>
+<script>
+const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let S={user:null,stores:[],store:null},C={},edit=null;
+const STAT=['Pending','Processing','Shipped','Delivered','Cancelled'];
+function toast(t,err){const d=document.createElement('div');d.className='toast'+(err?' err':'');d.textContent=t;document.body.append(d);setTimeout(()=>d.remove(),3500)}
+async function api(p,o={}){const h={'Content-Type':'application/json'};if(S.store)h['X-Store-Id']=S.store.id;
+ const r=await fetch('/api'+p,{...o,headers:h,body:o.body?JSON.stringify(o.body):undefined});let d={};try{d=await r.json()}catch{}
+ if(r.status===401&&!p.startsWith('/auth/')){S.user=null;location.hash='#login';render();throw new Error('Please log in.')}
+ if(!r.ok)throw new Error(typeof d.detail==='string'?d.detail:'Something went wrong. Please check your entries.');return d}
+const run=async f=>{try{await f()}catch(e){toast(e.message,1)}};
+const go=h=>{location.hash='#'+h};
+const money=(n,c='USD')=>Number(n).toFixed(2)+' '+c, when=d=>d?new Date(d).toLocaleString():'Never';
+
+/* ---------- auth ---------- */
+function authView(mode){const su=mode==='signup';
+ $('#root').innerHTML=`<div class="auth"><a class="logo" href="/"><i></i>Support &amp; Knowledge Pipeline</a><h1 style="margin-top:24px">${su?'Create your seller account':'Log in'}</h1>
+ <form id="af" class="card">${su?'<label>Your name<input name="name" required autocomplete="name"></label>':''}<label>Email<input name="email" type="email" required autocomplete="email"></label>
+ <label>Password${su?' (at least 8 characters)':''}<input name="password" type="password" required minlength="${su?8:1}" autocomplete="${su?'new-password':'current-password'}"></label>
+ <button class="pri">${su?'Create account':'Log in'}</button></form>
+ <p>${su?'Already have an account? <a href="#login">Log in</a>':'New seller? <a href="#signup">Create an account</a>'}</p></div>`;
+ $('#af').onsubmit=e=>{e.preventDefault();run(async()=>{S.user=await api(su?'/auth/signup':'/auth/login',{method:'POST',body:Object.fromEntries(new FormData(e.target))});await boot();go('overview')})}}
+async function logout(){await api('/auth/logout',{method:'POST'});S={user:null,stores:[],store:null};go('login')}
+
+/* ---------- boot + layout ---------- */
+async function boot(){S.stores=await api('/stores');const id=localStorage.getItem('store');S.store=S.stores.find(s=>s.id===id)||S.stores[0]||null;if(S.store)localStorage.setItem('store',S.store.id)}
+const NAV=[['overview','Overview'],['products','Products'],['policies','Policies'],['faqs','FAQ / Knowledge Base'],['orders','Orders'],['demo','Demo Orders'],['chats','Chats'],['tickets','Support Tickets'],['shopify','Shopify'],['analytics','Analytics'],['settings','Settings']];
+async function render(){const h=(location.hash||'#overview').slice(1);
+ if(h==='login'||h==='signup')return authView(h);
+ if(!S.user){try{S.user=await api('/auth/me');await boot()}catch{return authView('login')}}
+ if(!S.store)return setup();
+ $('#root').innerHTML=`<div class="app"><aside class="side"><a class="logo" style="color:#fff" href="/"><i></i>Support Pipeline</a>
+ <select id="ss" aria-label="Store">${S.stores.map(s=>`<option value="${s.id}" ${s.id===S.store.id?'selected':''}>${esc(s.name)}</option>`).join('')}<option value="new">+ New store</option></select>
+ ${NAV.map(n=>`<a href="#${n[0]}" class="${h===n[0]?'on':''}">${n[1]}</a>`).join('')}<a href="#" onclick="run(logout);return false">Log out (${esc(S.user.name)})</a></aside><main class="main" id="main"></main></div>`;
+ $('#ss').onchange=e=>{if(e.target.value==='new')return go('settings');S.store=S.stores.find(s=>s.id===e.target.value);localStorage.setItem('store',S.store.id);render()};
+ edit=null;run(()=>(PAGES[h]||PAGES.overview)(h))}
+function setup(){$('#root').innerHTML=`<div class="auth"><h1>Create your first store</h1><p class="hint">This is a demo store. You do not need Shopify.</p><form id="sf" class="card"><label>Store name<input name="name" required placeholder="My Demo Shop"></label><button class="pri">Create store</button></form></div>`;
+ $('#sf').onsubmit=e=>{e.preventDefault();run(async()=>{await api('/stores',{method:'POST',body:{name:e.target.name.value}});await boot();go('overview');render()})}}
+const main=h=>$('#main').innerHTML=h;
+const embedSnippet=()=>`<script src="${location.origin}/widget.js" data-key="${S.store.embed_key}" defer><\/script>`;
+
+/* ---------- generic CRUD pages ---------- */
+const CFG={
+ products:{t:'Products',hint:'Add what you sell. The chatbot uses the newest price and stock.',api:'/products',
+  f:[['title','Product name','text',1],['price','Price','number',1],['currency','Currency','text'],['in_stock','In stock','check'],['tags','Tags (comma separated)','text'],['url','Product link','text'],['image_url','Image link','text'],['description','Description','area',0,1]],
+  h:['Product','Price','Stock','Chat views'],r:r=>[`<b>${esc(r.title)}</b>`,esc(money(r.price,r.currency)),r.in_stock?'<span class="pill ok">In stock</span>':'<span class="pill bad">Out of stock</span>',r.views],def:{currency:'USD',in_stock:true}},
+ policies:{t:'Policies',hint:'Shipping, returns, refunds and other rules. Write one rule per line.',api:'/policies',f:[['title','Policy name','text',1],['body','Policy text','area',1,1]],h:['Policy','Text'],r:r=>[`<b>${esc(r.title)}</b>`,esc(r.body.slice(0,140))+(r.body.length>140?'...':'')]},
+ faqs:{t:'FAQ / Knowledge Base',hint:'Common questions and your answers.',api:'/faqs',f:[['question','Question','text',1,1],['answer','Answer','area',1,1]],h:['Question','Answer'],r:r=>[`<b>${esc(r.question)}</b>`,esc(r.answer.slice(0,140))]},
+ demo:{t:'Demo Orders',hint:'Make test orders to show how the chatbot checks order status. Customers must give the order number and email.',api:'/orders',demo:1,
+  f:[['order_number','Order number','text',1],['customer_name','Customer name','text'],['customer_email','Customer email','email',1],['total','Order total','number',1],['status','Status','select',0,0,STAT],['tracking_number','Tracking number','text'],['expected_delivery','Expected delivery date','date'],['items','Items (one per line, like: Blue Mug x2)','area',0,1]],
+  h:['Order','Customer','Items','Total','Status','Delivery'],def:{status:'Pending'},
+  r:r=>[`<b>${esc(r.order_number)}</b> <span class="pill demo">Demo Order</span>`,esc(r.customer_name)+'<br><small>'+esc(r.customer_email)+'</small>',esc(itemsTxt(r.items)),esc(money(r.total,r.currency)),
+   `<select onchange="setStatus('${r.id}',this.value)" aria-label="Order status">${STAT.map(s=>`<option ${s===r.status?'selected':''}>${s}</option>`).join('')}</select>`,esc(r.tracking_number||'')+'<br><small>'+esc(r.expected_delivery||'')+'</small>']}};
+const itemsTxt=i=>(i||[]).map(x=>`${x.name} x${x.qty||1}`).join(', ');
+const parseItems=v=>v.split('\n').map(s=>s.trim()).filter(Boolean).map(s=>{const m=s.match(/^(.*?)\s*(?:x\s*(\d+))?$/i);return{name:m[1]||s,qty:+(m[2]||1)}});
+function fld(f){const[n,l,t,req,full,opts]=f,cl=full?' class="full"':'';
+ if(t==='area')return`<label${cl}>${l}<textarea name="${n}" rows="3" ${req?'required':''}></textarea></label>`;
+ if(t==='check')return`<label class="chk"><input type="checkbox" name="${n}"> ${l}</label>`;
+ if(t==='select')return`<label>${l}<select name="${n}">${opts.map(o=>`<option>${o}</option>`).join('')}</select></label>`;
+ return`<label${cl}>${l}<input name="${n}" type="${t}" ${t==='number'?'step="any"':''} ${req?'required':''}></label>`}
+async function crud(k){const c=CFG[k];let rows=await api(c.api);if(c.demo)rows=rows.filter(r=>r.is_demo);C[k]=rows;
+ main(`<h1>${c.t}</h1><p class="hint">${c.hint}</p><form id="cf" class="card g">${c.f.map(fld).join('')}<div class="full"><button class="pri" id="sv">Add</button> <button type="button" onclick="clearForm('${k}')">Clear</button></div></form>
+ <div class="card tw"><table><tr>${c.h.map(x=>`<th>${x}</th>`).join('')}<th></th></tr>${rows.map(r=>`<tr>${c.r(r).map(x=>`<td>${x}</td>`).join('')}<td><button class="sm" onclick="editRow('${k}','${r.id}')">Edit</button> <button class="sm danger" onclick="delRow('${k}','${r.id}')">Delete</button></td></tr>`).join('')||`<tr><td colspan="9">Nothing here yet. Use the form above to add your first item.</td></tr>`}</table></div>`);
+ clearForm(k);$('#cf').onsubmit=e=>{e.preventDefault();run(async()=>{const b={};c.f.forEach(([n,,t])=>{const el=e.target.elements[n];b[n]=t==='check'?el.checked:n==='items'?parseItems(el.value):el.value});
+  const r=await api(c.api+(edit?'/'+edit:''),{method:edit?'PUT':'POST',body:b});toast(r.warning||'Saved.',!!r.warning);crud(k)})}}
+function clearForm(k){edit=null;const c=CFG[k],f=$('#cf');f.reset();c.f.forEach(([n,,t])=>{const d=(c.def||{})[n];if(d!==undefined){const el=f.elements[n];t==='check'?el.checked=d:el.value=d}});$('#sv').textContent='Add'}
+function editRow(k,id){const r=C[k].find(x=>x.id===id),f=$('#cf');edit=id;CFG[k].f.forEach(([n,,t])=>{const el=f.elements[n];const v=n==='items'?(r.items||[]).map(i=>`${i.name} x${i.qty||1}`).join('\n'):r[n];t==='check'?el.checked=!!v:el.value=v??''});$('#sv').textContent='Save changes';f.scrollIntoView({behavior:'smooth'})}
+function delRow(k,id){if(confirm('Delete this item? This cannot be undone.'))run(async()=>{await api(CFG[k].api+'/'+id,{method:'DELETE'});toast('Deleted.');crud(k)})}
+function setStatus(id,s){run(async()=>{await api('/orders/'+id,{method:'PUT',body:{status:s}});toast('Order status updated to '+s+'.')})}
+
+/* ---------- other pages ---------- */
+const pillS=s=>`<span class="pill ${s==='resolved'||s==='ai_resolved'?'ok':s==='escalated'||s==='urgent'?'bad':''}">${esc(s.replace('_',' '))}</span>`;
+function status(m){return`<div class="card banner"><span class="pill ${m.shopify.connected?'ok':''}">Shopify: ${m.shopify.connected?'Connected':'Not connected'}</span>${m.shopify.connected?'':'<span class="pill demo">Demo Mode: Active</span><span>You can still use the platform without Shopify.</span>'}</div>`}
+const stat=(n,l)=>`<div class="card"><b>${esc(n)}</b>${l}</div>`;
+async function overview(){const m=await api('/metrics');
+ main(`<h1>Overview</h1>${status(m)}<div class="cards">${stat(m.products,'Products')}${stat(m.policies,'Policies')}${stat(m.faqs,'FAQs')}${stat(m.orders,'Orders')}${stat(m.chats,'Chats')}${stat(m.open_tickets,'Open tickets')}</div>
+ <div class="card"><h3>Quick start</h3><ol class="steps"><li><a href="#products">Add a product</a> and a <a href="#policies">policy</a>.</li><li><a href="#demo">Create a demo order</a>.</li><li><a href="/chat.html?key=${S.store.embed_key}" target="_blank" rel="noopener">Open the customer chat</a> and ask a question.</li><li>Ask for a human, then check <a href="#tickets">Support Tickets</a>.</li></ol></div>`)}
+async function orders(){const r=await api('/orders');main(`<h1>Orders</h1><p class="hint">All orders for this store. Use <a href="#demo">Demo Orders</a> to create and edit test orders.</p><div class="card tw"><table><tr><th>Order</th><th>Customer</th><th>Total</th><th>Status</th></tr>${r.map(o=>`<tr><td>${esc(o.order_number)} ${o.is_demo?'<span class="pill demo">Demo Order</span>':''}</td><td>${esc(o.customer_name)}<br><small>${esc(o.customer_email)}</small></td><td>${esc(money(o.total,o.currency))}</td><td>${esc(o.status)}</td></tr>`).join('')||'<tr><td colspan="4">No orders yet.</td></tr>'}</table></div>`)}
+async function showChat(id,el,reply){const ms=await api('/chats/'+id);el.innerHTML=ms.map(m=>`<div class="msg ${m.role}"><small>${m.role==='ai'?'AI':m.role==='seller'?'You':'Customer'}${m.unanswered?' - unanswered':''}${m.feedback==='negative'?' - marked not helpful':''}</small><br>${esc(m.content)}</div>`).join('')+
+ `<form onsubmit="event.preventDefault();sendReply('${id}',this)" style="display:flex;gap:6px"><input name="t" placeholder="Write a reply to the customer" required><button class="pri">Send</button></form>`}
+function sendReply(id,f){run(async()=>{await api('/chats/'+id+'/reply',{method:'POST',body:{text:f.t.value}});toast('Reply sent.');showChat(id,f.parentElement)})}
+async function chats(){const r=await api('/chats');main(`<h1>Chats</h1><p class="hint">Every customer conversation for this store.</p>${r.map(c=>`<div class="card"><div>${pillS(c.status)} <b>${c.n}</b> messages &middot; ${when(c.updated_at)}<br>${esc(c.last_message||'')}</div><button class="sm" onclick="this.nextElementSibling.hidden=false;showChat('${c.id}',this.nextElementSibling);this.remove()">View conversation</button><div hidden></div></div>`).join('')||'<div class="card">No chats yet. Open the customer chat from the Overview page.</div>'}`)}
+async function tickets(){const r=await api('/tickets');main(`<h1>Support Tickets</h1><p class="hint">Your unified inbox. Urgent tickets are first.</p>${r.map(t=>`<div class="card"><div>${pillS(t.priority)} <b>${esc(t.subject)}</b> <small>(${esc(t.reason.replace('_',' '))})</small><br><small>${when(t.created_at)} ${t.customer_email?' &middot; '+esc(t.customer_email):''}</small></div>
+ <label style="max-width:220px;margin-top:8px">Status<select onchange="setTicket('${t.id}',this.value)">${['open','in_progress','resolved'].map(s=>`<option value="${s}" ${s===t.status?'selected':''}>${s.replace('_',' ')}</option>`).join('')}</select></label>
+ ${t.chat_id?`<button class="sm" onclick="showChat('${t.chat_id}',this.nextElementSibling);this.remove()">View chat and reply</button><div></div>`:''}</div>`).join('')||'<div class="card">No tickets yet. They appear when a customer asks for a human.</div>'}`)}
+function setTicket(id,s){run(async()=>{await api('/tickets/'+id,{method:'PATCH',body:{status:s}});toast('Ticket updated.');tickets()})}
+async function shopify(){const m=await api('/metrics'),s=S.store=(await api('/stores')).find(x=>x.id===S.store.id);
+ main(`<h1>Shopify connection</h1>${status(m)}<div class="card">${s.shopify_connected?`<p><b>${esc(s.shopify_domain)}</b><br>Connected: ${when(s.shopify_connected_at)}<br>Last sync: ${when(s.last_sync_at)}<br>Permissions: ${esc(s.shopify_scopes)}</p>
+ <button class="pri" onclick="sync()">Sync now</button> <button onclick="connect('${esc(s.shopify_domain)}')">Reconnect</button> <button class="danger" onclick="disc()">Disconnect</button>`:
+ `<p>Connecting Shopify is optional. It imports products, policies and recent orders, and keeps them updated.</p><label style="max-width:360px">Shop address<input id="sh" placeholder="my-shop.myshopify.com"></label><button class="pri" onclick="connect($('#sh').value)">Connect Shopify Store</button>`}</div>`)}
+function connect(d){d=(d||'').trim().toLowerCase();if(!d)return toast('Enter your shop address.',1);location.href='/api/shopify/start?shop='+encodeURIComponent(d)+'&store_id='+S.store.id}
+function sync(){toast('Syncing. This can take a minute.');run(async()=>{const r=await api('/shopify/sync/all',{method:'POST'});toast('Sync finished: '+Object.entries(r).map(e=>e.join(' ')).join(', '));shopify()})}
+function disc(){if(confirm('Disconnect Shopify? Your imported data stays.'))run(async()=>{await api('/shopify/disconnect',{method:'POST'});shopify()})}
+async function analytics(){const m=await api('/metrics');const list=(a,f)=>a.length?a.map(f).join(''):'<div class="hint">Nothing yet.</div>';
+ main(`<h1>Analytics</h1>${status(m)}<div class="cards">${stat(m.chats,'Total chats')}${stat(m.messages,'Total messages')}${stat(m.ai_resolved,'AI-resolved chats')}${stat(m.escalated,'Escalated chats')}</div>
+ <div class="card"><h3>Top questions</h3>${list(m.top_questions,t=>`<div>${esc(t.question)} <span class="pill">${t.n}</span></div>`)}</div>
+ <div class="card"><h3>Most viewed products</h3>${list(m.top_products,t=>`<div>${esc(t.title)} <span class="pill">${t.views} views</span></div>`)}</div>
+ <div class="card"><h3>Recent orders</h3>${list(m.recent_orders,o=>`<div>${esc(o.order_number)} ${o.is_demo?'<span class="pill demo">Demo Order</span>':''} ${esc(o.status)} - ${esc(o.customer_name)}</div>`)}</div>
+ <div class="card"><h3>Shopify sync</h3>${m.shopify.connected?'Last sync: '+when(m.shopify.last_sync_at):'Not connected'}</div>`)}
+function settings(){const s=S.store;main(`<h1>Settings</h1><div class="card"><h3>Store</h3><form onsubmit="event.preventDefault();rename(this)"><label style="max-width:360px">Store name<input name="n" value="${esc(s.name)}" required></label><button class="pri">Save name</button></form></div>
+ <div class="card"><h3>Chat widget</h3><p>Paste this code before the closing body tag on your website:</p><textarea rows="3" readonly onclick="this.select()">${esc(embedSnippet())}</textarea><p><a href="/chat.html?key=${s.embed_key}" target="_blank" rel="noopener">Open the customer chat preview</a></p></div>
+ <div class="card"><h3>AI search</h3><p class="hint">Rebuild the AI search index for all products, policies and FAQs.</p><button onclick="run(async()=>{toast('Re-indexing...');const r=await api('/reindex',{method:'POST'});toast('Re-indexed '+r.indexed+' items.')})">Re-index</button></div>
+ <div class="card"><h3>Add another store</h3><form onsubmit="event.preventDefault();newStore(this)"><label style="max-width:360px">Store name<input name="n" required></label><button>Create store</button></form></div>`)}
+function rename(f){run(async()=>{const u=await api('/stores/current',{method:'PUT',body:{name:f.n.value}});S.stores=S.stores.map(x=>x.id===u.id?u:x);S.store=u;toast('Saved.')})}
+function newStore(f){run(async()=>{const u=await api('/stores',{method:'POST',body:{name:f.n.value}});S.stores.push(u);S.store=u;localStorage.setItem('store',u.id);go('overview');render()})}
+const PAGES={overview,orders,chats,tickets,shopify,analytics,settings,products:()=>crud('products'),policies:()=>crud('policies'),faqs:()=>crud('faqs'),demo:()=>crud('demo')};
+addEventListener('hashchange',render);render();
+</script></body></html>

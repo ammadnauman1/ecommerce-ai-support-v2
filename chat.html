@@ -1,0 +1,4 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Customer chat preview</title><link rel="stylesheet" href="/style.css"></head>
+<body><div class="wrap" style="padding:40px 20px"><h1>Sample store page</h1><p>This page shows the customer chat widget for one store. Click &ldquo;Chat with us&rdquo; at the bottom right.</p><p id="e" class="hint"></p></div>
+<script>const k=new URLSearchParams(location.search).get('key');if(!k)document.getElementById('e').textContent='Add ?key=YOUR_EMBED_KEY to the address. You can copy the key from Settings in your dashboard.';
+else{const s=document.createElement('script');s.src='/widget.js';s.dataset.key=k;document.body.appendChild(s)}</script></body></html>
