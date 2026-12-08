@@ -9,7 +9,6 @@ from contextlib import asynccontextmanager
 
 import bcrypt
 import jwt
-from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException, Depends, Header
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -26,7 +25,6 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 CHAT_MODEL = os.getenv("GEMINI_CHAT_MODEL", "gemini-2.0-flash")
 EMBED_MODEL = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001")
 JWT_SECRET = os.getenv("JWT_SECRET", "")
-ENCRYPTION_KEY = os.getenv("ENCRYPTION_KEY", "")
 APP_URL = os.getenv("APP_URL", "").rstrip("/")
 TOKEN_HOURS = int(os.getenv("TOKEN_HOURS", "24"))
 
@@ -172,7 +170,7 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title=APP_NAME, version="2.0.0", lifespan=lifespan)
+app = FastAPI(title=APP_NAME, version="2.1.0", lifespan=lifespan)
 
 allowed_origins = [o for o in [APP_URL, "http://localhost:8000", "http://127.0.0.1:8000"] if o]
 app.add_middleware(
@@ -307,6 +305,61 @@ def retrieve_context(seller_id, store_id, question, limit=7):
         return []
 
 
+def fallback_store_answer(seller_id, store_id, question):
+    q_words = [w.lower() for w in re.findall(r"[a-zA-Z0-9]{3,}", question)]
+    policies = query(
+        "SELECT title, content FROM policies WHERE seller_id=%s AND store_id=%s ORDER BY id DESC LIMIT 10",
+        (seller_id, store_id),
+        all_rows=True,
+    ) or []
+    faqs = query(
+        "SELECT question, answer FROM faqs WHERE seller_id=%s AND store_id=%s ORDER BY id DESC LIMIT 10",
+        (seller_id, store_id),
+        all_rows=True,
+    ) or []
+    products = query(
+        "SELECT title, description, price, currency, inventory_status FROM products WHERE seller_id=%s AND store_id=%s ORDER BY id DESC LIMIT 10",
+        (seller_id, store_id),
+        all_rows=True,
+    ) or []
+
+    scored = []
+    for p in policies:
+        blob = f"{p['title']} {p['content']}".lower()
+        score = sum(1 for w in q_words if w in blob)
+        if score > 0:
+            scored.append((score, f"Policy ({p['title']}): {p['content']}"))
+    for f in faqs:
+        blob = f"{f['question']} {f['answer']}".lower()
+        score = sum(1 for w in q_words if w in blob)
+        if score > 0:
+            scored.append((score, f"FAQ ({f['question']}): {f['answer']}"))
+    for pr in products:
+        blob = f"{pr['title']} {pr['description']}".lower()
+        score = sum(1 for w in q_words if w in blob)
+        if score > 0:
+            scored.append(
+                (
+                    score,
+                    f"Product ({pr['title']}): {pr['description']} — {pr['price']} {pr['currency']} ({pr['inventory_status']})",
+                )
+            )
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    if scored:
+        return "\n\n".join([item[1] for item in scored[:3]])
+
+    # If keywords didn't match directly, return top available store facts so user still sees saved knowledge
+    all_facts = []
+    for p in policies[:2]:
+        all_facts.append(f"Policy ({p['title']}): {p['content']}")
+    for f in faqs[:2]:
+        all_facts.append(f"FAQ ({f['question']}): {f['answer']}")
+    for pr in products[:2]:
+        all_facts.append(f"Product ({pr['title']}): {pr['description']} — {pr['price']} {pr['currency']}")
+    return "\n\n".join(all_facts) if all_facts else None
+
+
 class Signup(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     email: str
@@ -363,12 +416,6 @@ class ChatIn(BaseModel):
     message: str
     order_number: Optional[str] = None
     customer_email: Optional[str] = None
-
-
-class TicketReply(BaseModel):
-    status: Optional[str] = None
-    priority: Optional[str] = None
-    reply: Optional[str] = None
 
 
 def owned_store(seller, store_id):
@@ -658,19 +705,28 @@ def public_chat(data: ChatIn):
         answer = "I’ve escalated your message to our support team. A specialist will reply shortly."
     else:
         context = retrieve_context(sid, stid, data.message)
-        if not context:
+        fb_text = fallback_store_answer(sid, stid, data.message)
+        facts_parts = []
+        if context:
+            facts_parts.extend([f"[{r['source_type']}] {r['chunk_text']}" for r in context])
+        if fb_text and fb_text not in "\n\n".join(facts_parts):
+            facts_parts.append(fb_text)
+
+        if not facts_parts:
             answer = "I don’t have enough information to answer that yet."
+        elif not GEMINI_API_KEY:
+            answer = "\n\n".join(facts_parts)
         else:
-            context_text = "\n\n".join([f"[{r['source_type']}] {r['chunk_text']}" for r in context])
+            context_text = "\n\n".join(facts_parts)
             prompt = (
-                "You are a helpful ecommerce support assistant. Answer using ONLY the store facts below.\n\n"
+                "You are a helpful ecommerce store support assistant. Answer clearly and concisely using ONLY the store facts below.\n\n"
                 f"STORE FACTS:\n{context_text}\n\nCUSTOMER QUESTION: {data.message}"
             )
             try:
                 response = gemini_client().models.generate_content(model=CHAT_MODEL, contents=prompt)
-                answer = (response.text or "I don’t have enough information to answer that yet.").strip()
-            except Exception:
-                answer = "Support AI is temporarily unavailable. Please try again in a moment."
+                answer = (response.text or "").strip() or "\n\n".join(facts_parts)
+            except Exception as exc:
+                answer = f"{facts_parts[0]}\n\n(AI note: {str(exc)[:140]})"
 
     query("INSERT INTO chat_messages(seller_id,store_id,chat_id,role,message) VALUES(%s,%s,%s,'assistant',%s)", (sid, stid, chat["id"], answer))
     query("UPDATE chats SET updated_at=now() WHERE id=%s", (chat["id"],))
@@ -763,7 +819,6 @@ def dashboard_ui():
       --primary-soft: #eef2ff;
       --sidebar-bg: #0f172a;
       --sidebar-ink: #cbd5e1;
-      --sidebar-active: #1e293b;
       --success-bg: #dcfce7;
       --success-ink: #166534;
       --danger-bg: #fee2e2;
@@ -920,7 +975,7 @@ def dashboard_ui():
       <form id="signupForm" class="hidden" onsubmit="handleSignup(event)">
         <div style="margin-bottom:12px;">
           <label>Your Name</label>
-          <input type="text" id="signupName" required placeholder="Ammad Nauman" />
+          <input type="text" id="signupName" required placeholder="Your Name" />
         </div>
         <div style="margin-bottom:12px;">
           <label>Email</label>
@@ -972,18 +1027,16 @@ def dashboard_ui():
       <main class="content">
         <div id="toast" class="toast"></div>
 
-        <!-- OVERVIEW -->
         <section id="sec-overview" class="sec">
           <div class="stats-grid" id="statsGrid"></div>
           <div class="card">
             <h2>Quick Knowledge & Support Status</h2>
             <p style="color:var(--muted); margin:0; line-height:1.6;">
-              Add <strong>Products</strong>, <strong>Policies</strong>, <strong>FAQs</strong>, and <strong>Orders</strong>. Any saved knowledge powers the customer AI chat widget immediately.
+              Add <strong>Products</strong>, <strong>Policies</strong>, <strong>FAQs</strong>, and <strong>Orders</strong>. Saved store facts power the customer AI chat widget.
             </p>
           </div>
         </section>
 
-        <!-- PRODUCTS -->
         <section id="sec-products" class="sec hidden">
           <div class="card">
             <h2>Add Product</h2>
@@ -1021,7 +1074,6 @@ def dashboard_ui():
           </div>
         </section>
 
-        <!-- POLICIES -->
         <section id="sec-policies" class="sec hidden">
           <div class="card">
             <h2>Add Store Policy</h2>
@@ -1043,7 +1095,6 @@ def dashboard_ui():
           </div>
         </section>
 
-        <!-- FAQS -->
         <section id="sec-faqs" class="sec hidden">
           <div class="card">
             <h2>Add FAQ</h2>
@@ -1065,7 +1116,6 @@ def dashboard_ui():
           </div>
         </section>
 
-        <!-- ORDERS -->
         <section id="sec-orders" class="sec hidden">
           <div class="card">
             <h2>Add Order</h2>
@@ -1105,7 +1155,6 @@ def dashboard_ui():
           </div>
         </section>
 
-        <!-- TICKETS -->
         <section id="sec-tickets" class="sec hidden">
           <div class="card">
             <h2>Escalated Support Tickets</h2>
@@ -1113,7 +1162,6 @@ def dashboard_ui():
           </div>
         </section>
 
-        <!-- WIDGET -->
         <section id="sec-widget" class="sec hidden">
           <div class="card">
             <h2>Embeddable Customer Chat Widget</h2>
@@ -1154,9 +1202,7 @@ def dashboard_ui():
       const res = await fetch(path, Object.assign({}, opts, { headers }));
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        if (res.status === 401) {
-          logout(false);
-        }
+        if (res.status === 401) logout(false);
         throw new Error(data.detail || data.message || ("Request failed (" + res.status + ")"));
       }
       return data;
