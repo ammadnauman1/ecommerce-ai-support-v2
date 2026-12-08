@@ -3,6 +3,9 @@ import re
 import json
 import html
 import secrets
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from contextlib import asynccontextmanager
@@ -835,6 +838,127 @@ def delete_order(store_id: int, order_id: int, user=Depends(current_user)):
     return {"success": True}
 
 
+# ---------------- Shopify order sync ----------------
+SHOPIFY_SHOP = _clean_env("SHOPIFY_SHOP").lower()  # example: my-store.myshopify.com
+SHOPIFY_CLIENT_ID = _clean_env("SHOPIFY_CLIENT_ID")
+SHOPIFY_CLIENT_SECRET = _clean_env("SHOPIFY_CLIENT_SECRET")
+SHOPIFY_OWNER_EMAIL = _clean_env("SHOPIFY_OWNER_EMAIL").lower()  # only this seller may sync
+SHOPIFY_API_VERSION = "2026-10"
+
+SHOPIFY_ORDERS_QUERY = """
+{
+  orders(first: 50, sortKey: CREATED_AT, reverse: true) {
+    nodes {
+      id name email cancelledAt displayFulfillmentStatus
+      currentTotalPriceSet { shopMoney { amount currencyCode } }
+      lineItems(first: 20) { nodes { name quantity } }
+      fulfillments(first: 5) { deliveredAt estimatedDeliveryAt trackingInfo(first: 1) { number } }
+    }
+  }
+}
+"""
+
+
+def shopify_post(url, body, headers):
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as res:
+            return json.loads(res.read().decode())
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="ignore")[:200]
+        print(f"Shopify error {exc.code}: {detail}", flush=True)
+        raise HTTPException(502, f"Shopify request failed ({exc.code}). Check Vercel logs.")
+    except Exception as exc:
+        print(f"Shopify connection error: {exc}", flush=True)
+        raise HTTPException(502, "Could not connect to Shopify. Check SHOPIFY_SHOP.")
+
+
+def fetch_shopify_orders():
+    if not re.fullmatch(r"[a-z0-9][a-z0-9\-]*\.myshopify\.com", SHOPIFY_SHOP):
+        raise HTTPException(503, "Set SHOPIFY_SHOP like my-store.myshopify.com")
+    if not SHOPIFY_CLIENT_ID or not SHOPIFY_CLIENT_SECRET:
+        raise HTTPException(503, "Set SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET.")
+    form = urllib.parse.urlencode(
+        {"grant_type": "client_credentials", "client_id": SHOPIFY_CLIENT_ID, "client_secret": SHOPIFY_CLIENT_SECRET}
+    ).encode()
+    token = shopify_post(
+        f"https://{SHOPIFY_SHOP}/admin/oauth/access_token",
+        form,
+        {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+    ).get("access_token")
+    if not token:
+        raise HTTPException(502, "Shopify did not return an access token.")
+    result = shopify_post(
+        f"https://{SHOPIFY_SHOP}/admin/api/{SHOPIFY_API_VERSION}/graphql.json",
+        json.dumps({"query": SHOPIFY_ORDERS_QUERY}).encode(),
+        {"Content-Type": "application/json", "X-Shopify-Access-Token": token},
+    )
+    if result.get("errors"):
+        print(f"Shopify GraphQL errors: {result['errors']}", flush=True)
+        raise HTTPException(502, f"Shopify: {str(result['errors'])[:200]}")
+    return result["data"]["orders"]["nodes"]
+
+
+def map_shopify_order(o):
+    fulfillments = o.get("fulfillments") or []
+    state = o.get("displayFulfillmentStatus")
+    if o.get("cancelledAt"):
+        status = "Cancelled"
+    elif state == "FULFILLED" and fulfillments and all(f.get("deliveredAt") for f in fulfillments):
+        status = "Delivered"
+    elif state == "FULFILLED":
+        status = "Shipped"
+    elif state in ("IN_PROGRESS", "PARTIALLY_FULFILLED", "PENDING_FULFILLMENT", "SCHEDULED", "ON_HOLD"):
+        status = "Processing"
+    else:
+        status = "Pending"
+    tracking = [t["number"] for f in fulfillments for t in (f.get("trackingInfo") or []) if t.get("number")]
+    dates = [f["estimatedDeliveryAt"][:10] for f in fulfillments if f.get("estimatedDeliveryAt")]
+    money = o["currentTotalPriceSet"]["shopMoney"]
+    return {
+        "external_id": o["id"],
+        "order_number": o["name"],
+        "email": (o.get("email") or "").strip().lower(),
+        "items": [{"name": i["name"], "quantity": i["quantity"]} for i in o["lineItems"]["nodes"]],
+        "total": money["amount"],
+        "currency": money["currencyCode"],
+        "status": status,
+        "tracking": ", ".join(tracking) or None,
+        "delivery": max(dates) if dates else None,
+    }
+
+
+@app.post("/api/stores/{store_id}/shopify/sync")
+def sync_shopify(store_id: int, user=Depends(current_user)):
+    owned_store(user, store_id)
+    if not SHOPIFY_OWNER_EMAIL or user["email"].lower() != SHOPIFY_OWNER_EMAIL:
+        raise HTTPException(403, "This account is not allowed to sync Shopify. Check SHOPIFY_OWNER_EMAIL.")
+    synced = skipped = 0
+    for raw in fetch_shopify_orders():
+        o = map_shopify_order(raw)
+        if not o["email"]:
+            skipped += 1
+            continue
+        # a manually added order with the same number is never overwritten
+        changed = query(
+            """INSERT INTO orders(seller_id,store_id,customer_email,order_number,items,total,currency,status,tracking_number,expected_delivery,is_demo,external_id)
+               VALUES(%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,FALSE,%s)
+               ON CONFLICT(store_id,order_number) DO UPDATE SET
+                 customer_email=EXCLUDED.customer_email, items=EXCLUDED.items, total=EXCLUDED.total,
+                 currency=EXCLUDED.currency, status=EXCLUDED.status, tracking_number=EXCLUDED.tracking_number,
+                 expected_delivery=EXCLUDED.expected_delivery, external_id=EXCLUDED.external_id, updated_at=now()
+               WHERE orders.external_id IS NOT NULL""",
+            (user["id"], store_id, o["email"], o["order_number"], json.dumps(o["items"]), o["total"],
+             o["currency"], o["status"], o["tracking"], o["delivery"], o["external_id"]),
+        )
+        if changed:
+            synced += 1
+        else:
+            skipped += 1
+    query("UPDATE stores SET shop_domain=%s,last_sync_at=now() WHERE id=%s AND seller_id=%s", (SHOPIFY_SHOP, store_id, user["id"]))
+    return {"synced": synced, "skipped": skipped}
+
+
 # ---------------- tickets ----------------
 @app.get("/api/stores/{store_id}/tickets")
 def list_tickets(store_id: int, user=Depends(current_user)):
@@ -862,6 +986,48 @@ def update_ticket(store_id: int, ticket_id: int, data: TicketUpdate, user=Depend
     if not t:
         raise HTTPException(404, "Ticket not found.")
     return t
+
+
+class TicketReply(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+
+
+@app.post("/api/stores/{store_id}/tickets/{ticket_id}/reply")
+def reply_ticket(store_id: int, ticket_id: int, data: TicketReply, user=Depends(current_user)):
+    """Seller (human) replies; the customer sees it in the same chat widget."""
+    owned_store(user, store_id)
+    text_value = data.message.strip()
+    if not text_value:
+        raise HTTPException(400, "Reply cannot be empty.")
+    t = query(
+        "SELECT chat_id FROM support_tickets WHERE id=%s AND seller_id=%s AND store_id=%s",
+        (ticket_id, user["id"], store_id),
+        one=True,
+    )
+    if not t or not t["chat_id"]:
+        raise HTTPException(404, "No chat found for this ticket.")
+    query(
+        "INSERT INTO chat_messages(seller_id,store_id,chat_id,role,message) VALUES(%s,%s,%s,'agent',%s)",
+        (user["id"], store_id, t["chat_id"], text_value),
+    )
+    query(
+        "UPDATE support_tickets SET status='In Progress', updated_at=now() WHERE id=%s AND seller_id=%s AND store_id=%s",
+        (ticket_id, user["id"], store_id),
+    )
+    return {"success": True}
+
+
+@app.get("/api/chat/replies")
+def chat_replies(store_key: str, session_id: str, after: int = 0):
+    """Public: only human replies for this visitor's own chat session."""
+    store = get_public_store(store_key)
+    return query(
+        """SELECT m.id, m.message FROM chat_messages m JOIN chats c ON c.id=m.chat_id
+           WHERE c.seller_id=%s AND c.store_id=%s AND c.session_id=%s AND m.role='agent' AND m.id>%s
+           ORDER BY m.id""",
+        (store["seller_id"], store["id"], session_id, after),
+        all_rows=True,
+    )
 
 
 @app.get("/api/stores/{store_id}/analytics")
@@ -987,12 +1153,26 @@ def widget(store_key: str):
     button:hover {{ background: #4338ca; }}
     .human {{ width: calc(100% - 24px); margin: 0 12px 12px; background: #eef2ff; color: #4338ca; border: 1px solid #c7d2fe; }}
     .human:hover {{ background: #e0e7ff; }}
+    .m {{ animation: pop .25s ease-out; }}
+    @keyframes pop {{ from {{ opacity: 0; transform: translateY(8px); }} to {{ opacity: 1; transform: none; }} }}
+    .typing span {{ display: inline-block; width: 6px; height: 6px; margin: 0 2px; border-radius: 999px; background: #94a3b8; animation: blink 1s infinite; }}
+    .typing span:nth-child(2) {{ animation-delay: .2s; }}
+    .typing span:nth-child(3) {{ animation-delay: .4s; }}
+    @keyframes blink {{ 50% {{ opacity: .2; transform: translateY(-3px); }} }}
+    .chips {{ display: flex; gap: 6px; padding: 8px 12px 0; flex-wrap: wrap; }}
+    .chips button {{ background: #fff; color: #4338ca; border: 1px solid #c7d2fe; border-radius: 999px; padding: 6px 10px; font-size: 12px; }}
+    .chips button:hover {{ background: #eef2ff; }}
   </style>
 </head>
 <body>
   <div class="box">
     <header><span><span class="dot"></span>{safe_name} AI Support</span></header>
     <div id="msgs"><div class="m a">Hi! Ask me about products, policies, FAQs, or your order. For order status, send your order number and the email you used at checkout.</div></div>
+    <div class="chips">
+      <button type="button" data-q="What is your return policy?">Return policy</button>
+      <button type="button" data-q="What products do you have?">Products</button>
+      <button type="button" data-q="Where is my order?">Order status</button>
+    </div>
     <form id="f">
       <input id="inp" placeholder="Type your question..." autocomplete="off" required />
       <button type="submit">Send</button>
@@ -1019,6 +1199,11 @@ def widget(store_key: str):
     }}
     async function send(q) {{
       addMsg(q, "u");
+      const typing = document.createElement("div");
+      typing.className = "m a typing";
+      typing.innerHTML = "<span></span><span></span><span></span>";
+      msgs.appendChild(typing);
+      msgs.scrollTop = msgs.scrollHeight;
       try {{
         const r = await fetch("/api/chat", {{
           method: "POST",
@@ -1026,11 +1211,32 @@ def widget(store_key: str):
           body: JSON.stringify({{store_key: STORE_KEY, session_id: SID, message: q}})
         }});
         const j = await r.json();
+        typing.remove();
         addMsg(j.answer || j.detail || "No response.", "a");
       }} catch (err) {{
+        typing.remove();
         addMsg("Network error. Please try again.", "a");
       }}
     }}
+    document.querySelectorAll(".chips button").forEach((b) => b.addEventListener("click", () => send(b.dataset.q)));
+    let lastReply = 0, checking = false;
+    async function checkReplies() {{
+      if (checking || document.hidden) return;
+      checking = true;
+      try {{
+        const qs = new URLSearchParams({{store_key: STORE_KEY, session_id: SID, after: lastReply}});
+        const r = await fetch("/api/chat/replies?" + qs);
+        if (r.ok) {{
+          for (const m of await r.json()) {{
+            addMsg("Support team: " + m.message, "a");
+            lastReply = m.id;
+          }}
+        }}
+      }} catch (e) {{}}
+      checking = false;
+    }}
+    checkReplies();
+    setInterval(checkReplies, 5000);
     form.addEventListener("submit", (e) => {{
       e.preventDefault();
       const q = inp.value.trim();
@@ -1193,6 +1399,11 @@ def dashboard_ui():
     }
     .tab-btn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
     .hidden { display: none !important; }
+    .sec { animation: fadeIn .3s ease-out; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+    .stat-box { transition: transform .15s, box-shadow .15s; }
+    .stat-box:hover { transform: translateY(-3px); box-shadow: 0 8px 18px rgba(15,23,42,.1); }
+    tbody tr:hover { background: var(--primary-soft); }
     code { background: var(--surface-subtle); padding: 2px 6px; border-radius: 6px; font-size: 12.5px; }
   </style>
 </head>
@@ -1398,6 +1609,7 @@ def dashboard_ui():
           </div>
           <div class="card">
             <h2>Saved Orders</h2>
+            <button type="button" id="shopifyBtn" class="btn" style="margin-bottom:12px;" onclick="syncShopify()">Sync Shopify Orders</button>
             <div id="ordersList">No records yet.</div>
           </div>
         </section>
@@ -1415,7 +1627,7 @@ def dashboard_ui():
             <p style="color:var(--muted);">Embed this iframe on any storefront:</p>
             <pre style="background:var(--surface-subtle); padding:12px; border-radius:10px; overflow:auto;"><code id="embedSnippet"></code></pre>
             <div style="margin-top:16px;">
-              <iframe id="widgetPreview" style="width:100%; max-width:420px; height:580px; border:0; border-radius:16px;"></iframe>
+              <iframe id="widgetPreview" style="width:100%; max-width:420px; height:630px; border:0; border-radius:16px;"></iframe>
             </div>
           </div>
         </section>
@@ -1562,7 +1774,7 @@ def dashboard_ui():
       const st = stores.find(s => Number(s.id) === Number(activeStoreId));
       if (st) {
         const url = `${location.origin}/api/widget/${st.embed_key}`;
-        document.getElementById("embedSnippet").textContent = `<iframe src="${url}" width="400" height="580" style="border:0;border-radius:16px;"></iframe>`;
+        document.getElementById("embedSnippet").textContent = `<iframe src="${url}" width="400" height="630" style="border:0;border-radius:16px;"></iframe>`;
         document.getElementById("widgetPreview").src = url;
       }
     }
@@ -1726,17 +1938,57 @@ def dashboard_ui():
       }
     }
 
+    async function syncShopify() {
+      const btn = document.getElementById("shopifyBtn");
+      btn.disabled = true; btn.textContent = "Syncing...";
+      try {
+        const r = await api(`/api/stores/${activeStoreId}/shopify/sync`, { method: "POST" });
+        showToast(`Shopify: ${r.synced} orders synced, ${r.skipped} skipped.`);
+        await Promise.all([loadOrders(), loadStats()]);
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false; btn.textContent = "Sync Shopify Orders";
+      }
+    }
+
     async function loadTickets() {
       const rows = await api(`/api/stores/${activeStoreId}/tickets`);
       const box = document.getElementById("ticketsList");
       if (!rows.length) { box.textContent = "No records yet."; return; }
-      box.innerHTML = `<table><thead><tr><th>Subject</th><th>Message</th><th>Priority</th><th>Status</th></tr></thead><tbody>` +
+      box.innerHTML = `<table><thead><tr><th>Subject</th><th>Message</th><th>Priority</th><th>Status</th><th>Action</th></tr></thead><tbody>` +
         rows.map(r => `<tr>
           <td><strong>${escapeHtml(r.subject)}</strong></td>
           <td>${escapeHtml(r.message)}</td>
           <td>${escapeHtml(r.priority)}</td>
           <td><span class="pill">${escapeHtml(r.status)}</span></td>
+          <td>
+            <button class="btn-ghost" onclick="replyTicket(${r.id})">Reply</button>
+            <button class="btn-ghost" onclick="resolveTicket(${r.id})">Resolve</button>
+          </td>
         </tr>`).join("") + `</tbody></table>`;
+    }
+
+    async function replyTicket(id) {
+      const message = prompt("Write your reply to the customer:");
+      if (!message || !message.trim()) return;
+      try {
+        await api(`/api/stores/${activeStoreId}/tickets/${id}/reply`, { method: "POST", body: JSON.stringify({ message }) });
+        showToast("Reply sent to customer chat.");
+        await Promise.all([loadTickets(), loadStats()]);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function resolveTicket(id) {
+      try {
+        await api(`/api/stores/${activeStoreId}/tickets/${id}`, { method: "PUT", body: JSON.stringify({ status: "Resolved" }) });
+        showToast("Ticket resolved.");
+        await Promise.all([loadTickets(), loadStats()]);
+      } catch (err) {
+        showToast(err.message, true);
+      }
     }
 
     async function delItem(type, id) {
@@ -1748,6 +2000,12 @@ def dashboard_ui():
         showToast(err.message, true);
       }
     }
+
+    // live updates: new tickets and counts appear without reloading the page
+    setInterval(() => {
+      if (!token || !activeStoreId || document.hidden) return;
+      Promise.all([loadStats(), loadTickets()]).catch(() => {});
+    }, 10000);
 
     bootApp();
   </script>
