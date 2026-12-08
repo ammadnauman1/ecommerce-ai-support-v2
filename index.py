@@ -1075,7 +1075,26 @@ def public_chat(data: ChatIn):
     if data.order_number:
         cands.add(norm_order(data.order_number))
 
-    if HUMAN_RE.search(data.message):
+    open_ticket = query(
+        "SELECT id FROM support_tickets WHERE chat_id=%s AND seller_id=%s AND store_id=%s AND status<>'Resolved' ORDER BY id DESC LIMIT 1",
+        (chat["id"], sid, stid),
+        one=True,
+    )
+    small = re.sub(r"[^a-z ]", "", data.message.lower()).strip()
+    if open_ticket:
+        # a human is handling this chat: add the message to the ticket, the bot stays quiet
+        query(
+            "UPDATE support_tickets SET message = message || %s, updated_at=now() WHERE id=%s",
+            ("\nCustomer: " + data.message, open_ticket["id"]),
+        )
+        answer = "Your message has been sent to our support team."
+    elif small in ("hi", "hello", "hey", "salam", "aoa", "assalam o alaikum", "assalamualaikum"):
+        answer = "Hello! How can I help you today? You can ask about products, policies or your order."
+    elif small in ("thanks", "thank you", "ok", "okay", "shukria"):
+        answer = "You’re welcome! Is there anything else I can help with?"
+    elif small in ("no", "bye", "no thanks", "goodbye"):
+        answer = "Alright. Have a great day!"
+    elif HUMAN_RE.search(data.message):
         query("UPDATE chats SET escalated=TRUE,updated_at=now() WHERE id=%s AND seller_id=%s AND store_id=%s", (chat["id"], sid, stid))
         query(
             "INSERT INTO support_tickets(seller_id,store_id,chat_id,customer_email,subject,message,priority) VALUES(%s,%s,%s,%s,%s,%s,'High')",
@@ -1258,7 +1277,7 @@ def dashboard_ui():
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PulseCart AI — Ecommerce Knowledge & Support Studio</title>
+  <title>Ecommerce Intelligent Support &amp; Knowledge Pipeline</title>
   <style>
     :root {
       --bg: #f8fafc;
@@ -1405,6 +1424,43 @@ def dashboard_ui():
     .stat-box:hover { transform: translateY(-3px); box-shadow: 0 8px 18px rgba(15,23,42,.1); }
     tbody tr:hover { background: var(--primary-soft); }
     code { background: var(--surface-subtle); padding: 2px 6px; border-radius: 6px; font-size: 12.5px; }
+    /* ===== animated theme ===== */
+    body { transition: background .3s, color .3s; }
+    body.dark { --bg:#0b1020; --surface:#151b2e; --surface-subtle:#1d2540; --ink:#e8ecf8; --muted:#97a3c0; --border:#2a3354; --primary-soft:#262b55; }
+    body.dark label { color: var(--ink); }
+    input, textarea, select { background: var(--surface); color: var(--ink); }
+    .sidebar { background: linear-gradient(180deg,#1e1b4b,#0f172a); }
+    .nav-btn:hover { transform: translateX(5px); }
+    .nav-btn.active { background: linear-gradient(135deg,#6366f1,#8b5cf6); box-shadow: 0 8px 20px rgba(99,102,241,.4); }
+    .card { animation: rise .45s ease-out; transition: box-shadow .25s, background .3s; }
+    .card:hover { box-shadow: 0 12px 30px rgba(79,70,229,.14); }
+    @keyframes rise { from { opacity:0; transform: translateY(16px); } to { opacity:1; transform:none; } }
+    .btn { background: linear-gradient(135deg,#4f46e5,#8b5cf6); }
+    .btn:hover:not(:disabled) { transform: translateY(-2px); box-shadow: 0 8px 18px rgba(99,102,241,.4); }
+    .stat-box { border:0; color:#fff; animation: rise .5s ease-out; }
+    .stat-box .stat-label, .stat-box .stat-val { color:#fff; }
+    .stat-box:nth-child(1) { background: linear-gradient(135deg,#6366f1,#8b5cf6); }
+    .stat-box:nth-child(2) { background: linear-gradient(135deg,#0ea5e9,#2563eb); }
+    .stat-box:nth-child(3) { background: linear-gradient(135deg,#10b981,#0d9488); }
+    .stat-box:nth-child(4) { background: linear-gradient(135deg,#f59e0b,#ea580c); }
+    .stat-box:nth-child(5) { background: linear-gradient(135deg,#ec4899,#be185d); }
+    .stat-box:nth-child(6) { background: linear-gradient(135deg,#ef4444,#b91c1c); }
+    .bar-row { display:grid; grid-template-columns:100px 1fr 40px; align-items:center; gap:10px; margin:10px 0; font-size:13px; }
+    .bar-track { height:12px; background:var(--surface-subtle); border-radius:99px; overflow:hidden; }
+    .bar { height:100%; border-radius:99px; background:linear-gradient(90deg,#4f46e5,#06b6d4); transition: width .8s ease; }
+    #authView { max-width:none; min-height:100vh; background:linear-gradient(-45deg,#312e81,#4f46e5,#0891b2,#7c3aed); background-size:300% 300%; animation: flow 10s ease infinite; }
+    @keyframes flow { 0%,100% { background-position:0% 50%; } 50% { background-position:100% 50%; } }
+    .modal { position:fixed; inset:0; background:rgba(2,6,23,.6); display:grid; place-items:center; z-index:20; padding:16px; }
+    .modal .card { width:100%; max-width:440px; max-height:90vh; overflow:auto; margin:0; }
+    .modal label { margin-top:10px; }
+    .sec table { display:block; overflow-x:auto; }
+    @media (max-width: 760px) {
+      .app-shell { flex-direction:column; }
+      .sidebar { width:100%; flex-direction:row; overflow-x:auto; padding:10px; }
+      .sidebar .brand { display:none; }
+      .nav-btn { width:auto; white-space:nowrap; }
+      .content { padding:14px; }
+    }
   </style>
 </head>
 <body>
@@ -1414,6 +1470,7 @@ def dashboard_ui():
         <div class="brand-badge">P</div>
         <span>PulseCart AI Workspace</span>
       </div>
+      <h2 style="text-align:center;font-size:20px;line-height:1.35;">Ecommerce Intelligent Support &amp; Knowledge Pipeline</h2>
       <div id="authToast" class="toast"></div>
       <div class="tabs">
         <button type="button" id="tabLogin" class="tab-btn active" onclick="switchAuthTab('login')">Log In</button>
@@ -1470,13 +1527,14 @@ def dashboard_ui():
     <div class="main-area">
       <header class="topbar">
         <div class="topbar-left">
-          <h1>Seller Workspace</h1>
+          <h1>Ecommerce Intelligent Support &amp; Knowledge Pipeline</h1>
           <p id="sellerMeta">Loading account...</p>
         </div>
         <div class="topbar-right">
           <div style="min-width:200px;">
             <select id="storeSelect" onchange="onStoreChange()"></select>
           </div>
+          <button class="btn-ghost" onclick="toggleTheme()">🌓 Theme</button>
           <button class="btn-ghost" onclick="openNewStorePrompt()">+ Add Store</button>
           <button class="btn-ghost" onclick="logout()">Log Out</button>
         </div>
@@ -1488,7 +1546,8 @@ def dashboard_ui():
         <section id="sec-overview" class="sec">
           <div class="stats-grid" id="statsGrid"></div>
           <div class="card">
-            <h2>Quick Knowledge & Support Status</h2>
+            <h2>Store Activity</h2>
+            <div id="chart" style="margin-bottom:16px;"></div>
             <p style="color:var(--muted); margin:0; line-height:1.6;">
               Add <strong>Products</strong>, <strong>Policies</strong>, <strong>FAQs</strong>, and <strong>Orders</strong>. Saved store facts power the customer AI chat widget.
             </p>
@@ -1781,18 +1840,23 @@ def dashboard_ui():
 
     async function loadStats() {
       const st = await api(`/api/stores/${activeStoreId}/analytics`);
-      document.getElementById("statsGrid").innerHTML = [
-        ["Products", st.products],
-        ["Policies", st.policies],
-        ["FAQs", st.faqs],
-        ["Orders", st.orders],
-        ["Chats", st.chats],
-        ["Open Tickets", st.open_tickets]
-      ].map(([k, v]) => `<div class="stat-box"><div class="stat-label">${k}</div><div class="stat-val">${v ?? 0}</div></div>`).join("");
+      const grid = document.getElementById("statsGrid");
+      const key = activeStoreId + JSON.stringify(st);
+      if (grid.dataset.key === key) return;   // redraw only when numbers change
+      grid.dataset.key = key;
+      const data = [["Products", st.products], ["Policies", st.policies], ["FAQs", st.faqs], ["Orders", st.orders], ["Chats", st.chats], ["Open Tickets", st.open_tickets]]
+        .map(([k, v]) => [k, Number(v || 0)]);
+      grid.innerHTML = data.map(([k]) => `<div class="stat-box"><div class="stat-label">${k}</div><div class="stat-val">0</div></div>`).join("");
+      grid.querySelectorAll(".stat-val").forEach((el, i) => countUp(el, data[i][1]));
+      const max = Math.max(1, ...data.map(d => d[1]));
+      const chart = document.getElementById("chart");
+      chart.innerHTML = data.map(([k, v]) => `<div class="bar-row"><span>${k}</span><div class="bar-track"><div class="bar" style="width:0"></div></div><strong>${v}</strong></div>`).join("");
+      setTimeout(() => chart.querySelectorAll(".bar").forEach((el, i) => el.style.width = (data[i][1] / max * 100) + "%"), 60);
     }
 
     async function loadProducts() {
       const rows = await api(`/api/stores/${activeStoreId}/products`);
+      CACHE.products = rows;
       const box = document.getElementById("productsList");
       if (!rows.length) { box.textContent = "No records yet."; return; }
       box.innerHTML = `<table><thead><tr><th>Title</th><th>Price</th><th>Stock</th><th>Action</th></tr></thead><tbody>` +
@@ -1800,7 +1864,7 @@ def dashboard_ui():
           <td><strong>${escapeHtml(r.title)}</strong><br><span style="color:var(--muted);font-size:12px;">${escapeHtml(r.description)}</span></td>
           <td>${r.price ?? "-"} ${escapeHtml(r.currency || "")}</td>
           <td><span class="pill">${escapeHtml(r.inventory_status || "")}</span></td>
-          <td><button class="btn-danger" onclick="delItem('products', ${r.id})">Delete</button></td>
+          <td><button class="btn-ghost" onclick="editItem('products', ${r.id})">Edit</button> <button class="btn-danger" onclick="delItem('products', ${r.id})">Delete</button></td>
         </tr>`).join("") + `</tbody></table>`;
     }
 
@@ -1834,13 +1898,14 @@ def dashboard_ui():
 
     async function loadPolicies() {
       const rows = await api(`/api/stores/${activeStoreId}/policies`);
+      CACHE.policies = rows;
       const box = document.getElementById("policiesList");
       if (!rows.length) { box.textContent = "No records yet."; return; }
       box.innerHTML = `<table><thead><tr><th>Title</th><th>Details</th><th>Action</th></tr></thead><tbody>` +
         rows.map(r => `<tr>
           <td><strong>${escapeHtml(r.title)}</strong></td>
           <td>${escapeHtml(r.content)}</td>
-          <td><button class="btn-danger" onclick="delItem('policies', ${r.id})">Delete</button></td>
+          <td><button class="btn-ghost" onclick="editItem('policies', ${r.id})">Edit</button> <button class="btn-danger" onclick="delItem('policies', ${r.id})">Delete</button></td>
         </tr>`).join("") + `</tbody></table>`;
     }
 
@@ -1868,13 +1933,14 @@ def dashboard_ui():
 
     async function loadFaqs() {
       const rows = await api(`/api/stores/${activeStoreId}/faqs`);
+      CACHE.faqs = rows;
       const box = document.getElementById("faqsList");
       if (!rows.length) { box.textContent = "No records yet."; return; }
       box.innerHTML = `<table><thead><tr><th>Question</th><th>Answer</th><th>Action</th></tr></thead><tbody>` +
         rows.map(r => `<tr>
           <td><strong>${escapeHtml(r.question)}</strong></td>
           <td>${escapeHtml(r.answer)}</td>
-          <td><button class="btn-danger" onclick="delItem('faqs', ${r.id})">Delete</button></td>
+          <td><button class="btn-ghost" onclick="editItem('faqs', ${r.id})">Edit</button> <button class="btn-danger" onclick="delItem('faqs', ${r.id})">Delete</button></td>
         </tr>`).join("") + `</tbody></table>`;
     }
 
@@ -1902,6 +1968,7 @@ def dashboard_ui():
 
     async function loadOrders() {
       const rows = await api(`/api/stores/${activeStoreId}/orders`);
+      CACHE.orders = rows;
       const box = document.getElementById("ordersList");
       if (!rows.length) { box.textContent = "No records yet."; return; }
       box.innerHTML = `<table><thead><tr><th>Order #</th><th>Customer</th><th>Total</th><th>Status</th><th>Action</th></tr></thead><tbody>` +
@@ -1910,7 +1977,7 @@ def dashboard_ui():
           <td>${escapeHtml(r.customer_email)}</td>
           <td>${r.total ?? 0} ${escapeHtml(r.currency || "")}</td>
           <td><span class="pill">${escapeHtml(r.status)}</span></td>
-          <td><button class="btn-danger" onclick="delItem('orders', ${r.id})">Delete</button></td>
+          <td><button class="btn-ghost" onclick="editItem('orders', ${r.id})">Edit</button> <button class="btn-danger" onclick="delItem('orders', ${r.id})">Delete</button></td>
         </tr>`).join("") + `</tbody></table>`;
     }
 
@@ -1959,7 +2026,7 @@ def dashboard_ui():
       box.innerHTML = `<table><thead><tr><th>Subject</th><th>Message</th><th>Priority</th><th>Status</th><th>Action</th></tr></thead><tbody>` +
         rows.map(r => `<tr>
           <td><strong>${escapeHtml(r.subject)}</strong></td>
-          <td>${escapeHtml(r.message)}</td>
+          <td style="white-space:pre-wrap;">${escapeHtml(r.message)}</td>
           <td>${escapeHtml(r.priority)}</td>
           <td><span class="pill">${escapeHtml(r.status)}</span></td>
           <td>
@@ -2000,6 +2067,64 @@ def dashboard_ui():
         showToast(err.message, true);
       }
     }
+
+    const CACHE = {};
+    const STATUSES = ["Pending", "Processing", "Shipped", "Delivered", "Cancelled"];
+    const FIELDS = {
+      products: [["title", "Title"], ["price", "Price", "number"], ["currency", "Currency"], ["inventory_status", "Inventory Status"], ["description", "Description", "textarea"]],
+      policies: [["title", "Title"], ["content", "Details", "textarea"]],
+      faqs: [["question", "Question"], ["answer", "Answer", "textarea"]],
+      orders: [["status", "Status", "select"], ["tracking_number", "Tracking Number"], ["expected_delivery", "Expected Delivery", "date"]]
+    };
+
+    function editItem(type, id) {
+      const row = (CACHE[type] || []).find(r => Number(r.id) === id);
+      if (!row) return;
+      const modal = document.createElement("div");
+      modal.className = "modal";
+      modal.innerHTML = `<form class="card"><h2>Edit</h2>` + FIELDS[type].map(([name, label, kind]) => {
+        const val = escapeHtml(row[name]);
+        let field = `<input name="${name}" type="${kind || "text"}" step="0.01" value="${val}">`;
+        if (kind === "textarea") field = `<textarea name="${name}">${val}</textarea>`;
+        if (kind === "select") field = `<select name="${name}">` + STATUSES.map(o => `<option ${o === row[name] ? "selected" : ""}>${o}</option>`).join("") + `</select>`;
+        return `<label>${label}</label>${field}`;
+      }).join("") + `<div style="margin-top:16px;display:flex;gap:8px;"><button class="btn">Save</button><button type="button" class="btn-ghost">Cancel</button></div></form>`;
+      document.body.appendChild(modal);
+      const storeId = activeStoreId;
+      modal.querySelector(".btn-ghost").onclick = () => modal.remove();
+      modal.querySelector("form").onsubmit = async (e) => {
+        e.preventDefault();
+        const values = Object.fromEntries(new FormData(e.target));
+        if (type === "products") {
+          values.price = values.price === "" ? null : Number(values.price);
+          Object.assign(values, { image_url: row.image_url, product_url: row.product_url, tags: row.tags || "" });
+        }
+        try {
+          await api(`/api/stores/${storeId}/${type}/${id}`, { method: "PUT", body: JSON.stringify(values) });
+          modal.remove();
+          showToast("Updated!");
+          await refreshAll();
+        } catch (err) {
+          showToast(err.message, true);
+          modal.remove();
+        }
+      };
+    }
+
+    function countUp(el, target) {
+      const start = performance.now();
+      (function step(now) {
+        const t = Math.max(0, Math.min(1, (now - start) / 700));
+        el.textContent = Math.round(target * t);
+        if (t < 1) requestAnimationFrame(step);
+      })(start);
+    }
+
+    function toggleTheme() {
+      const dark = document.body.classList.toggle("dark");
+      try { localStorage.setItem("theme", dark ? "dark" : "light"); } catch (e) {}
+    }
+    try { if (localStorage.getItem("theme") === "dark") document.body.classList.add("dark"); } catch (e) {}
 
     // live updates: new tickets and counts appear without reloading the page
     setInterval(() => {
