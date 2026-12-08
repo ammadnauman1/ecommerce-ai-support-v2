@@ -244,22 +244,33 @@ def embed_text(text_value):
     return response.embeddings[0].values
 
 def index_source(seller_id, store_id, source_type, source_id, text_value, metadata=None):
-    query("DELETE FROM knowledge_chunks WHERE seller_id=%s AND store_id=%s AND source_type=%s AND source_id=%s",
-          (seller_id,store_id,source_type,source_id))
-    for part in chunks(text_value):
-        vector = embed_text(part)
-        query("""INSERT INTO knowledge_chunks
-          (seller_id,store_id,source_type,source_id,chunk_text,embedding,metadata)
-          VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb)""",
-          (seller_id,store_id,source_type,source_id,part,vector,json.dumps(metadata or {})))
+    """Best-effort knowledge indexing. Product/policy/FAQ always saves even if Gemini fails."""
+    if not GEMINI_API_KEY:
+        return
+    try:
+        query("DELETE FROM knowledge_chunks WHERE seller_id=%s AND store_id=%s AND source_type=%s AND source_id=%s",
+              (seller_id, store_id, source_type, source_id))
+        for part in chunks(text_value):
+            vector = embed_text(part)
+            query("""INSERT INTO knowledge_chunks
+              (seller_id,store_id,source_type,source_id,chunk_text,embedding,metadata)
+              VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb)""",
+              (seller_id, store_id, source_type, source_id, part, vector, json.dumps(metadata or {})))
+    except Exception:
+        pass
 
 def retrieve_context(seller_id, store_id, question, limit=7):
-    vector = embed_text(question)
-    rows = query("""SELECT source_type,source_id,chunk_text,metadata
-        FROM knowledge_chunks WHERE seller_id=%s AND store_id=%s AND embedding IS NOT NULL
-        ORDER BY embedding <=> %s::vector LIMIT %s""",
-        (seller_id,store_id,vector,limit), all_rows=True)
-    return rows or []
+    if not GEMINI_API_KEY:
+        return []
+    try:
+        vector = embed_text(question)
+        rows = query("""SELECT source_type,source_id,chunk_text,metadata
+            FROM knowledge_chunks WHERE seller_id=%s AND store_id=%s AND embedding IS NOT NULL
+            ORDER BY embedding <=> %s::vector LIMIT %s""",
+            (seller_id, store_id, vector, limit), all_rows=True)
+        return rows or []
+    except Exception:
+        return []
 
 def encrypt_token(token):
     if not ENCRYPTION_KEY:
@@ -808,6 +819,10 @@ h2{color:var(--navy)}h3{margin-top:0}.muted{color:var(--muted)}.pill{display:inl
 table{border-collapse:collapse;width:100%;font-size:13px}td,th{text-align:left;padding:10px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted)}
 .formgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.hide{display:none!important}
 .modal{max-width:470px;margin:45px auto}.modal h2{margin-top:0}.notice{padding:12px;border-radius:8px;background:#eff6ff;color:#1e40af;margin:12px 0}
+.notice.err{background:#fef2f2;color:#991b1b;border:1px solid #fecaca}
+.notice.ok{background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0}
+#toast{position:fixed;bottom:24px;right:24px;z-index:99;min-width:240px;max-width:360px;padding:14px 18px;border-radius:12px;background:#0f172a;color:#fff;font-weight:600;box-shadow:0 12px 40px rgba(0,0,0,.25);opacity:0;transform:translateY(16px);transition:opacity .25s,transform .25s;pointer-events:none}
+#toast.show{opacity:1;transform:translateY(0)}#toast.ok{background:#059669}#toast.err{background:#dc2626}
 @media(max-width:760px){.layout{grid-template-columns:1fr}.side{display:grid;grid-template-columns:repeat(2,1fr)}.wrap{padding:20px 13px}.hero{padding:40px 25px}.formgrid{grid-template-columns:1fr}}
 .hero{background:radial-gradient(circle at 80% 0%,#1d4ed8 0,transparent 45%),linear-gradient(135deg,#0b1220,#13233f);position:relative;overflow:hidden}
 .hero .pill{background:#0f2a4d;color:#7dd3fc;border:1px solid #1e4976}
@@ -871,12 +886,17 @@ if(section==='Settings'){let s=stores.find(x=>x.id===storeId);v=`<div class="car
 $('view').innerHTML=head+v;
 }catch(e){$('view').innerHTML=head+`<div class="notice">${esc(e.message)}</div>`}}
 function table(rows,cols){if(!rows.length)return '<p class="muted">No records yet.</p>';return `<div style="overflow:auto"><table><thead><tr>${cols.map(c=>`<th>${c}</th>`).join('')}</tr></thead><tbody>${rows.map(r=>`<tr>${cols.map(c=>`<td>${esc(typeof r[c]==='object'?JSON.stringify(r[c]):r[c])}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`}
-async function addProduct(){await api(`/api/stores/${storeId}/products`,{method:'POST',body:JSON.stringify({title:$('pt').value,description:$('pd').value,price:Number($('pp').value)||null,currency:$('pc').value||'USD',inventory_status:$('pi').value||'Unknown'})});render()}
-async function addPolicy(){await api(`/api/stores/${storeId}/policies`,{method:'POST',body:JSON.stringify({title:$('pt').value,content:$('pc').value})});render()}
-async function addFAQ(){await api(`/api/stores/${storeId}/faqs`,{method:'POST',body:JSON.stringify({question:$('fq').value,answer:$('fa').value})});render()}
-async function addOrder(){let items=[];try{items=JSON.parse($('oi').value||'[]')}catch(e){alert('Items must be valid JSON, such as [{"name":"T-shirt","quantity":1}]');return}
-await api(`/api/stores/${storeId}/orders`,{method:'POST',body:JSON.stringify({customer_name:$('on').value,customer_email:$('oe').value,order_number:$('oo').value,total:Number($('ot').value)||0,currency:$('oc').value||'USD',items,status:$('os').value,tracking_number:$('otr').value||null,expected_delivery:$('od').value||null})});render()}
-async function newStore(){let name=prompt('Store name');if(!name)return;await api('/api/stores',{method:'POST',body:JSON.stringify({name})});let d=await api('/api/me');stores=d.stores;storeId=stores[stores.length-1].id;renderSide();render()}
-async function connectShopify(){let domain=$('shopdomain').value.trim();await api(`/api/stores/${storeId}/shopify-domain`,{method:'POST',body:JSON.stringify({domain})}).catch(()=>{});let d=await api(`/api/shopify/connect/${storeId}`);location.href=d.authorization_url}
+function toast(msg,type){var t=document.getElementById('toast');if(!t){t=document.createElement('div');t.id='toast';document.body.appendChild(t)}t.textContent=msg;t.className='show '+(type||'ok');clearTimeout(window._tt);window._tt=setTimeout(function(){t.className=''},3000)}
+async function addProduct(){try{var title=$('pt').value.trim();if(!title){toast('Title is required','err');return}
+await api('/api/stores/'+storeId+'/products',{method:'POST',body:JSON.stringify({title:title,description:$('pd').value,price:Number($('pp').value)||null,currency:($('pc').value||'USD').toUpperCase(),inventory_status:$('pi').value||'Unknown'})});toast('Product saved successfully');render()}catch(e){toast(e.message||'Could not save product','err')}}
+async function addPolicy(){try{var title=$('pt').value.trim();if(!title){toast('Title is required','err');return}
+await api('/api/stores/'+storeId+'/policies',{method:'POST',body:JSON.stringify({title:title,content:$('pc').value})});toast('Policy saved');render()}catch(e){toast(e.message||'Could not save policy','err')}}
+async function addFAQ(){try{var q=$('fq').value.trim();if(!q){toast('Question is required','err');return}
+await api('/api/stores/'+storeId+'/faqs',{method:'POST',body:JSON.stringify({question:q,answer:$('fa').value})});toast('FAQ saved');render()}catch(e){toast(e.message||'Could not save FAQ','err')}}
+async function addOrder(){try{var items=[];try{items=JSON.parse($('oi').value||'[]')}catch(err){toast('Items must be valid JSON, e.g. [{"name":"T-shirt","quantity":1}]','err');return}
+if(!$('oe').value||!$('oo').value){toast('Customer email and order number are required','err');return}
+await api('/api/stores/'+storeId+'/orders',{method:'POST',body:JSON.stringify({customer_name:$('on').value,customer_email:$('oe').value,order_number:$('oo').value,total:Number($('ot').value)||0,currency:$('oc').value||'USD',items:items,status:$('os').value,tracking_number:$('otr').value||null,expected_delivery:$('od').value||null})});toast('Order created');render()}catch(e){toast(e.message||'Could not create order','err')}}
+async function newStore(){var name=prompt('Store name');if(!name)return;try{await api('/api/stores',{method:'POST',body:JSON.stringify({name:name})});var d=await api('/api/me');stores=d.stores;storeId=stores[stores.length-1].id;renderSide();render();toast('Store created')}catch(e){toast(e.message,'err')}}
+async function connectShopify(){try{var domain=$('shopdomain').value.trim();await api('/api/stores/'+storeId+'/shopify-domain',{method:'POST',body:JSON.stringify({domain:domain})}).catch(function(){});var d=await api('/api/shopify/connect/'+storeId);location.href=d.authorization_url}catch(e){toast(e.message,'err')}}
 if(token)boot();else showLanding();
 </script></body></html>"""
