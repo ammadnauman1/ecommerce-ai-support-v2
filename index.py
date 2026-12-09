@@ -6,13 +6,10 @@ import secrets
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
 from typing import Optional
 from contextlib import asynccontextmanager
 
-import bcrypt
-import jwt
-from fastapi import FastAPI, HTTPException, Depends, Header
+from fastapi import FastAPI, HTTPException, Depends
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -36,9 +33,7 @@ DATABASE_URL = _clean_env("DATABASE_URL")
 GEMINI_API_KEY = _clean_env("GEMINI_API_KEY")
 CHAT_MODEL = _clean_env("GEMINI_CHAT_MODEL") or "gemini-3.5-flash-lite"
 EMBED_MODEL = _clean_env("GEMINI_EMBED_MODEL") or "gemini-embedding-001"
-JWT_SECRET = _clean_env("JWT_SECRET")
 APP_URL = _clean_env("APP_URL").rstrip("/")
-TOKEN_HOURS = int(_clean_env("TOKEN_HOURS", "24") or "24")
 
 CANDIDATE_CHAT_MODELS = list(
     dict.fromkeys(
@@ -46,9 +41,8 @@ CANDIDATE_CHAT_MODELS = list(
             m
             for m in [
                 _clean_env("GEMINI_CHAT_MODEL"),
-                            "gemini-3.5-flash-lite",
-            "gemini-3.5-flash",
-
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash",
             ]
             if m
         ]
@@ -201,7 +195,7 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title=APP_NAME, version="2.2.0", lifespan=lifespan)
+app = FastAPI(title=APP_NAME, version="2.3.0", lifespan=lifespan)
 
 allowed_origins = [o for o in [APP_URL, "http://localhost:8000", "http://127.0.0.1:8000"] if o]
 app.add_middleware(
@@ -210,37 +204,26 @@ app.add_middleware(
     allow_origin_regex=r"https://.*\.vercel\.app$",
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allow_headers=["Authorization", "Content-Type", "X-Embed-Key", "X-Admin-Key"],
+    allow_headers=["Content-Type", "X-Embed-Key"],
 )
 
 
+# ---------- single-owner mode (no login) ----------
 def require_config():
     if not DATABASE_URL:
         raise HTTPException(503, "Set DATABASE_URL in Vercel environment variables.")
-    if not JWT_SECRET:
-        raise HTTPException(503, "Set JWT_SECRET in Vercel environment variables.")
 
 
-def make_token(seller_id: int):
-    return jwt.encode(
-        {"sub": str(seller_id), "exp": datetime.now(timezone.utc) + timedelta(hours=TOKEN_HOURS)},
-        JWT_SECRET,
-        algorithm="HS256",
-    )
-
-
-def current_user(authorization: Optional[str] = Header(None)):
+def current_user():
+    """No login: the oldest seller row is the owner. It is created automatically if none exists."""
     require_config()
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(401, "Please log in or create an account first.")
-    try:
-        payload = jwt.decode(authorization[7:], JWT_SECRET, algorithms=["HS256"])
-        sid = int(payload["sub"])
-    except Exception:
-        raise HTTPException(401, "Your session is invalid or expired. Please log in again.")
-    seller = query("SELECT id,name,email FROM sellers WHERE id=%s", (sid,), one=True)
+    init_db()
+    seller = query("SELECT id,name,email FROM sellers ORDER BY id LIMIT 1", one=True)
     if not seller:
-        raise HTTPException(401, "Seller account not found.")
+        query(
+            "INSERT INTO sellers(name,email,password_hash) VALUES('Owner','owner@local','-') ON CONFLICT (email) DO NOTHING"
+        )
+        seller = query("SELECT id,name,email FROM sellers ORDER BY id LIMIT 1", one=True)
     return seller
 
 
@@ -249,19 +232,6 @@ def seller_store(store_id: int, seller):
     if not store:
         raise HTTPException(404, "Store not found.")
     return store
-
-
-def hash_password(password):
-    if len(password) < 8:
-        raise HTTPException(400, "Password must be at least 8 characters.")
-    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
-
-
-def verify_password(password, hashed):
-    try:
-        return bcrypt.checkpw(password.encode(), hashed.encode())
-    except Exception:
-        return False
 
 
 def gemini_client():
@@ -455,18 +425,6 @@ def format_order(o):
     return "\n".join(lines)
 
 
-class Signup(BaseModel):
-    name: str = Field(min_length=1, max_length=120)
-    email: str
-    password: str = Field(min_length=8, max_length=200)
-    store_name: str = Field(default="My Store", max_length=120)
-
-
-class Login(BaseModel):
-    email: str
-    password: str
-
-
 class StoreCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     domain: Optional[str] = None
@@ -547,44 +505,8 @@ def health():
         return JSONResponse(status_code=503, content={"status": "error", "database": str(exc)})
 
 
-@app.post("/api/auth/signup")
-def signup(data: Signup):
-    require_config()
-    init_db()
-    email = data.email.strip().lower()
-    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
-        raise HTTPException(400, "Enter a valid email address.")
-    existing = query("SELECT id FROM sellers WHERE email=%s", (email,), one=True)
-    if existing:
-        raise HTTPException(409, "An account with this email already exists. Please log in.")
-    seller = query(
-        "INSERT INTO sellers(name,email,password_hash) VALUES(%s,%s,%s) RETURNING id,name,email",
-        (data.name.strip(), email, hash_password(data.password)),
-        one=True,
-    )
-    key = secrets.token_urlsafe(32)
-    query("INSERT INTO stores(seller_id,name,embed_key) VALUES(%s,%s,%s)", (seller["id"], data.store_name.strip() or "My Store", key))
-    return {"token": make_token(seller["id"]), "seller": seller}
-
-
-@app.post("/api/auth/login")
-def login(data: Login):
-    require_config()
-    init_db()
-    seller = query("SELECT * FROM sellers WHERE email=%s", (data.email.strip().lower(),), one=True)
-    if not seller or not verify_password(data.password, seller["password_hash"]):
-        raise HTTPException(401, "Email or password is incorrect.")
-    return {"token": make_token(seller["id"]), "seller": {"id": seller["id"], "name": seller["name"], "email": seller["email"]}}
-
-
-@app.post("/api/auth/logout")
-def logout(user=Depends(current_user)):
-    return {"success": True, "message": "Logged out."}
-
-
 @app.get("/api/me")
 def me(user=Depends(current_user)):
-    init_db()
     stores = query(
         "SELECT id,name,domain,shop_domain,connected_at,last_sync_at,embed_key FROM stores WHERE seller_id=%s ORDER BY id",
         (user["id"],),
@@ -644,7 +566,7 @@ def add_product(store_id: int, data: ProductIn, user=Depends(current_user)):
 
 @app.put("/api/stores/{store_id}/products/{product_id}")
 def update_product(store_id: int, product_id: int, data: ProductIn, user=Depends(current_user)):
-    """NEW: edit a product (for example the price). Old embeddings are deleted and new ones created."""
+    """Edit a product (for example the price). Old embeddings are deleted and new ones created."""
     owned_store(user, store_id)
     p = query(
         """UPDATE products SET title=%s,description=%s,price=%s,currency=%s,inventory_status=%s,image_url=%s,product_url=%s,tags=%s,updated_at=now()
@@ -701,7 +623,7 @@ def add_policy(store_id: int, data: PolicyIn, user=Depends(current_user)):
 
 @app.put("/api/stores/{store_id}/policies/{policy_id}")
 def update_policy(store_id: int, policy_id: int, data: PolicyIn, user=Depends(current_user)):
-    """NEW: edit a policy and refresh its embeddings."""
+    """Edit a policy and refresh its embeddings."""
     owned_store(user, store_id)
     p = query(
         "UPDATE policies SET title=%s,content=%s,updated_at=now() WHERE id=%s AND seller_id=%s AND store_id=%s RETURNING *",
@@ -743,7 +665,7 @@ def add_faq(store_id: int, data: FAQIn, user=Depends(current_user)):
 
 @app.put("/api/stores/{store_id}/faqs/{faq_id}")
 def update_faq(store_id: int, faq_id: int, data: FAQIn, user=Depends(current_user)):
-    """NEW: edit a FAQ and refresh its embeddings."""
+    """Edit a FAQ and refresh its embeddings."""
     owned_store(user, store_id)
     f = query(
         "UPDATE faqs SET question=%s,answer=%s,updated_at=now() WHERE id=%s AND seller_id=%s AND store_id=%s RETURNING *",
@@ -798,7 +720,7 @@ def add_order(store_id: int, data: OrderIn, user=Depends(current_user)):
 
 @app.put("/api/stores/{store_id}/orders/{order_id}")
 def update_order(store_id: int, order_id: int, data: OrderUpdate, user=Depends(current_user)):
-    """NEW: change order status, tracking number, delivery date, etc. The chatbot reads the latest values."""
+    """Change order status, tracking number, delivery date, etc. The chatbot reads the latest values."""
     owned_store(user, store_id)
     fields = data.model_dump(exclude_unset=True)
     if "status" in fields and fields["status"] not in ORDER_STATUSES:
@@ -842,7 +764,6 @@ def delete_order(store_id: int, order_id: int, user=Depends(current_user)):
 SHOPIFY_SHOP = _clean_env("SHOPIFY_SHOP").lower()  # example: my-store.myshopify.com
 SHOPIFY_CLIENT_ID = _clean_env("SHOPIFY_CLIENT_ID")
 SHOPIFY_CLIENT_SECRET = _clean_env("SHOPIFY_CLIENT_SECRET")
-SHOPIFY_OWNER_EMAIL = _clean_env("SHOPIFY_OWNER_EMAIL").lower()  # only this seller may sync
 SHOPIFY_API_VERSION = "2026-10"
 
 SHOPIFY_ORDERS_QUERY = """
@@ -931,8 +852,6 @@ def map_shopify_order(o):
 @app.post("/api/stores/{store_id}/shopify/sync")
 def sync_shopify(store_id: int, user=Depends(current_user)):
     owned_store(user, store_id)
-    if not SHOPIFY_OWNER_EMAIL or user["email"].lower() != SHOPIFY_OWNER_EMAIL:
-        raise HTTPException(403, "This account is not allowed to sync Shopify. Check SHOPIFY_OWNER_EMAIL.")
     synced = skipped = 0
     for raw in fetch_shopify_orders():
         o = map_shopify_order(raw)
@@ -973,7 +892,7 @@ def list_tickets(store_id: int, user=Depends(current_user)):
 
 @app.put("/api/stores/{store_id}/tickets/{ticket_id}")
 def update_ticket(store_id: int, ticket_id: int, data: TicketUpdate, user=Depends(current_user)):
-    """NEW: change ticket status (Open / In Progress / Resolved) or priority."""
+    """Change ticket status (Open / In Progress / Resolved) or priority."""
     owned_store(user, store_id)
     if data.status and data.status not in ["Open", "In Progress", "Resolved"]:
         raise HTTPException(400, "Invalid ticket status.")
@@ -1269,7 +1188,7 @@ def widget(store_key: str):
 </html>""")
 
 
-# ---------------- seller dashboard ----------------
+# ---------------- seller dashboard (no login) ----------------
 @app.get("/", response_class=HTMLResponse)
 def dashboard_ui():
     return HTMLResponse("""<!doctype html>
@@ -1277,7 +1196,7 @@ def dashboard_ui():
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Ecommerce Intelligent Support &amp; Knowledge Pipeline</title>
+  <title>Store Support Dashboard</title>
   <style>
     :root {
       --bg: #f8fafc;
@@ -1410,13 +1329,6 @@ def dashboard_ui():
       display: inline-block; padding: 3px 9px; border-radius: 999px;
       font-size: 12px; font-weight: 600; background: var(--primary-soft); color: var(--primary);
     }
-    .auth-card { max-width: 440px; margin: 48px auto; }
-    .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
-    .tab-btn {
-      flex: 1; padding: 9px; border-radius: 10px; border: 1px solid var(--border);
-      background: var(--surface-subtle); font-weight: 600; cursor: pointer;
-    }
-    .tab-btn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
     .hidden { display: none !important; }
     .sec { animation: fadeIn .3s ease-out; }
     @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
@@ -1448,8 +1360,6 @@ def dashboard_ui():
     .bar-row { display:grid; grid-template-columns:100px 1fr 40px; align-items:center; gap:10px; margin:10px 0; font-size:13px; }
     .bar-track { height:12px; background:var(--surface-subtle); border-radius:99px; overflow:hidden; }
     .bar { height:100%; border-radius:99px; background:linear-gradient(90deg,#4f46e5,#06b6d4); transition: width .8s ease; }
-    #authView { max-width:none; min-height:100vh; background:linear-gradient(-45deg,#312e81,#4f46e5,#0891b2,#7c3aed); background-size:300% 300%; animation: flow 10s ease infinite; }
-    @keyframes flow { 0%,100% { background-position:0% 50%; } 50% { background-position:100% 50%; } }
     .modal { position:fixed; inset:0; background:rgba(2,6,23,.6); display:grid; place-items:center; z-index:20; padding:16px; }
     .modal .card { width:100%; max-width:440px; max-height:90vh; overflow:auto; margin:0; }
     .modal label { margin-top:10px; }
@@ -1464,56 +1374,11 @@ def dashboard_ui():
   </style>
 </head>
 <body>
-  <div id="authView" class="content">
-    <div class="card auth-card">
-      <div class="brand" style="color:var(--ink); border-bottom-color:var(--border); padding-left:0;">
-        <div class="brand-badge">P</div>
-        <span>PulseCart AI Workspace</span>
-      </div>
-      <h2 style="text-align:center;font-size:20px;line-height:1.35;">Ecommerce Intelligent Support &amp; Knowledge Pipeline</h2>
-      <div id="authToast" class="toast"></div>
-      <div class="tabs">
-        <button type="button" id="tabLogin" class="tab-btn active" onclick="switchAuthTab('login')">Log In</button>
-        <button type="button" id="tabSignup" class="tab-btn" onclick="switchAuthTab('signup')">Create Account</button>
-      </div>
-      <form id="loginForm" onsubmit="handleLogin(event)">
-        <div style="margin-bottom:12px;">
-          <label>Email</label>
-          <input type="email" id="loginEmail" required placeholder="seller@store.com" />
-        </div>
-        <div style="margin-bottom:16px;">
-          <label>Password</label>
-          <input type="password" id="loginPassword" required placeholder="••••••••" />
-        </div>
-        <button type="submit" class="btn" style="width:100%; justify-content:center;">Sign In to Workspace</button>
-      </form>
-      <form id="signupForm" class="hidden" onsubmit="handleSignup(event)">
-        <div style="margin-bottom:12px;">
-          <label>Your Name</label>
-          <input type="text" id="signupName" required placeholder="Your Name" />
-        </div>
-        <div style="margin-bottom:12px;">
-          <label>Email</label>
-          <input type="email" id="signupEmail" required placeholder="seller@store.com" />
-        </div>
-        <div style="margin-bottom:12px;">
-          <label>Store Name</label>
-          <input type="text" id="signupStore" value="My Store" required />
-        </div>
-        <div style="margin-bottom:16px;">
-          <label>Password (min 8 chars)</label>
-          <input type="password" id="signupPassword" minlength="8" required placeholder="Create a strong password" />
-        </div>
-        <button type="submit" class="btn" style="width:100%; justify-content:center;">Create Account & Store</button>
-      </form>
-    </div>
-  </div>
-
-  <div id="appView" class="app-shell hidden">
+  <div id="appView" class="app-shell">
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-badge">P</div>
-        <span>PulseCart AI</span>
+        <div class="brand-badge">S</div>
+        <span>Support Dashboard</span>
       </div>
       <button class="nav-btn active" data-sec="overview" onclick="openSection('overview', this)">Overview</button>
       <button class="nav-btn" data-sec="products" onclick="openSection('products', this)">Products</button>
@@ -1528,7 +1393,7 @@ def dashboard_ui():
       <header class="topbar">
         <div class="topbar-left">
           <h1>Ecommerce Intelligent Support &amp; Knowledge Pipeline</h1>
-          <p id="sellerMeta">Loading account...</p>
+          <p id="sellerMeta">Loading...</p>
         </div>
         <div class="topbar-right">
           <div style="min-width:200px;">
@@ -1536,7 +1401,6 @@ def dashboard_ui():
           </div>
           <button class="btn-ghost" onclick="toggleTheme()">🌓 Theme</button>
           <button class="btn-ghost" onclick="openNewStorePrompt()">+ Add Store</button>
-          <button class="btn-ghost" onclick="logout()">Log Out</button>
         </div>
       </header>
 
@@ -1695,7 +1559,6 @@ def dashboard_ui():
   </div>
 
   <script>
-    let token = localStorage.getItem("token") || "";
     let stores = [];
     let activeStoreId = null;
 
@@ -1707,90 +1570,25 @@ def dashboard_ui():
       el._t = setTimeout(() => { el.className = "toast"; }, 4500);
     }
 
-    function switchAuthTab(tab) {
-      document.getElementById("tabLogin").classList.toggle("active", tab === "login");
-      document.getElementById("tabSignup").classList.toggle("active", tab === "signup");
-      document.getElementById("loginForm").classList.toggle("hidden", tab !== "login");
-      document.getElementById("signupForm").classList.toggle("hidden", tab !== "signup");
-    }
-
     async function api(path, opts = {}) {
       const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
-      if (token) headers["Authorization"] = "Bearer " + token;
       const res = await fetch(path, Object.assign({}, opts, { headers }));
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        if (res.status === 401) logout(false);
-        throw new Error(data.detail || data.message || ("Request failed (" + res.status + ")"));
-      }
+      if (!res.ok) throw new Error(data.detail || data.message || ("Request failed (" + res.status + ")"));
       return data;
     }
 
-    async function handleLogin(e) {
-      e.preventDefault();
-      try {
-        const data = await api("/api/auth/login", {
-          method: "POST",
-          body: JSON.stringify({
-            email: document.getElementById("loginEmail").value,
-            password: document.getElementById("loginPassword").value
-          })
-        });
-        token = data.token;
-        localStorage.setItem("token", token);
-        await bootApp();
-      } catch (err) {
-        showToast(err.message, true, "authToast");
-      }
-    }
-
-    async function handleSignup(e) {
-      e.preventDefault();
-      try {
-        const data = await api("/api/auth/signup", {
-          method: "POST",
-          body: JSON.stringify({
-            name: document.getElementById("signupName").value,
-            email: document.getElementById("signupEmail").value,
-            store_name: document.getElementById("signupStore").value,
-            password: document.getElementById("signupPassword").value
-          })
-        });
-        token = data.token;
-        localStorage.setItem("token", token);
-        await bootApp();
-      } catch (err) {
-        showToast(err.message, true, "authToast");
-      }
-    }
-
-    function logout(notify = true) {
-      token = "";
-      localStorage.removeItem("token");
-      document.getElementById("appView").classList.add("hidden");
-      document.getElementById("authView").classList.remove("hidden");
-      if (notify) showToast("Logged out.", false, "authToast");
-    }
-
     async function bootApp() {
-      if (!token) {
-        document.getElementById("authView").classList.remove("hidden");
-        document.getElementById("appView").classList.add("hidden");
-        return;
-      }
       try {
         const meData = await api("/api/me");
-        document.getElementById("authView").classList.add("hidden");
-        document.getElementById("appView").classList.remove("hidden");
-        document.getElementById("sellerMeta").textContent = meData.seller.name + " · " + meData.seller.email;
+        document.getElementById("sellerMeta").textContent = "Store owner dashboard";
         stores = meData.stores || [];
         const sel = document.getElementById("storeSelect");
         sel.innerHTML = stores.map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join("");
         activeStoreId = stores.length ? stores[0].id : null;
         if (activeStoreId) await refreshAll();
       } catch (err) {
-        logout(false);
-        showToast(err.message, true, "authToast");
+        showToast(err.message, true);
       }
     }
 
@@ -2128,7 +1926,7 @@ def dashboard_ui():
 
     // live updates: new tickets and counts appear without reloading the page
     setInterval(() => {
-      if (!token || !activeStoreId || document.hidden) return;
+      if (!activeStoreId || document.hidden) return;
       Promise.all([loadStats(), loadTickets()]).catch(() => {});
     }, 10000);
 
