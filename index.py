@@ -195,7 +195,7 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title=APP_NAME, version="2.3.0", lifespan=lifespan)
+app = FastAPI(title=APP_NAME, version="2.4.0", lifespan=lifespan)
 
 allowed_origins = [o for o in [APP_URL, "http://localhost:8000", "http://127.0.0.1:8000"] if o]
 app.add_middleware(
@@ -794,7 +794,7 @@ def shopify_post(url, body, headers):
         raise HTTPException(502, "Could not connect to Shopify. Check SHOPIFY_SHOP.")
 
 
-def fetch_shopify_orders():
+def shopify_token():
     if not re.fullmatch(r"[a-z0-9][a-z0-9\-]*\.myshopify\.com", SHOPIFY_SHOP):
         raise HTTPException(503, "Set SHOPIFY_SHOP like my-store.myshopify.com")
     if not SHOPIFY_CLIENT_ID or not SHOPIFY_CLIENT_SECRET:
@@ -809,15 +809,48 @@ def fetch_shopify_orders():
     ).get("access_token")
     if not token:
         raise HTTPException(502, "Shopify did not return an access token.")
+    return token
+
+
+def shopify_graphql(token, gql, variables=None):
     result = shopify_post(
         f"https://{SHOPIFY_SHOP}/admin/api/{SHOPIFY_API_VERSION}/graphql.json",
-        json.dumps({"query": SHOPIFY_ORDERS_QUERY}).encode(),
+        json.dumps({"query": gql, "variables": variables or {}}).encode(),
         {"Content-Type": "application/json", "X-Shopify-Access-Token": token},
     )
     if result.get("errors"):
         print(f"Shopify GraphQL errors: {result['errors']}", flush=True)
         raise HTTPException(502, f"Shopify: {str(result['errors'])[:200]}")
-    return result["data"]["orders"]["nodes"]
+    return result["data"]
+
+
+def fetch_shopify_orders():
+    return shopify_graphql(shopify_token(), SHOPIFY_ORDERS_QUERY)["orders"]["nodes"]
+
+
+SHOPIFY_PRODUCTS_QUERY = """
+{
+  products(first: 50, sortKey: UPDATED_AT, reverse: true, query: "status:active") {
+    nodes {
+      id title description handle onlineStoreUrl tags totalInventory
+      priceRangeV2 { minVariantPrice { amount currencyCode } }
+      featuredImage { url }
+    }
+  }
+}
+"""
+SHOPIFY_POLICIES_QUERY = "{ shop { shopPolicies { title body type } } }"
+SHOPIFY_PAGES_QUERY = "{ pages(first: 20) { nodes { id title body } } }"
+SHOPIFY_ORDER_FIELDS = """id name email cancelledAt displayFulfillmentStatus
+      currentTotalPriceSet { shopMoney { amount currencyCode } }
+      lineItems(first: 20) { nodes { name quantity } }
+      fulfillments(first: 5) { deliveredAt estimatedDeliveryAt trackingInfo(first: 1) { number } }"""
+SHOPIFY_ORDER_LOOKUP = "query($q: String!) { orders(first: 3, query: $q) { nodes { " + SHOPIFY_ORDER_FIELDS + " } } }"
+
+
+def strip_html(value):
+    text_value = re.sub(r"<[^>]+>", " ", value or "")
+    return re.sub(r"\s+", " ", html.unescape(text_value)).strip()
 
 
 def map_shopify_order(o):
@@ -849,33 +882,174 @@ def map_shopify_order(o):
     }
 
 
-@app.post("/api/stores/{store_id}/shopify/sync")
-def sync_shopify(store_id: int, user=Depends(current_user)):
-    owned_store(user, store_id)
+def upsert_shopify_order(seller_id, store_id, o):
+    # a manually added order with the same number is never overwritten
+    return query(
+        """INSERT INTO orders(seller_id,store_id,customer_email,order_number,items,total,currency,status,tracking_number,expected_delivery,is_demo,external_id)
+           VALUES(%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,FALSE,%s)
+           ON CONFLICT(store_id,order_number) DO UPDATE SET
+             customer_email=EXCLUDED.customer_email, items=EXCLUDED.items, total=EXCLUDED.total,
+             currency=EXCLUDED.currency, status=EXCLUDED.status, tracking_number=EXCLUDED.tracking_number,
+             expected_delivery=EXCLUDED.expected_delivery, external_id=EXCLUDED.external_id, updated_at=now()
+           WHERE orders.external_id IS NOT NULL""",
+        (seller_id, store_id, o["email"], o["order_number"], json.dumps(o["items"]), o["total"],
+         o["currency"], o["status"], o["tracking"], o["delivery"], o["external_id"]),
+    )
+
+
+def sync_shopify_orders(seller_id, store_id):
     synced = skipped = 0
     for raw in fetch_shopify_orders():
         o = map_shopify_order(raw)
         if not o["email"]:
             skipped += 1
             continue
-        # a manually added order with the same number is never overwritten
-        changed = query(
-            """INSERT INTO orders(seller_id,store_id,customer_email,order_number,items,total,currency,status,tracking_number,expected_delivery,is_demo,external_id)
-               VALUES(%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,FALSE,%s)
-               ON CONFLICT(store_id,order_number) DO UPDATE SET
-                 customer_email=EXCLUDED.customer_email, items=EXCLUDED.items, total=EXCLUDED.total,
-                 currency=EXCLUDED.currency, status=EXCLUDED.status, tracking_number=EXCLUDED.tracking_number,
-                 expected_delivery=EXCLUDED.expected_delivery, external_id=EXCLUDED.external_id, updated_at=now()
-               WHERE orders.external_id IS NOT NULL""",
-            (user["id"], store_id, o["email"], o["order_number"], json.dumps(o["items"]), o["total"],
-             o["currency"], o["status"], o["tracking"], o["delivery"], o["external_id"]),
-        )
-        if changed:
+        if upsert_shopify_order(seller_id, store_id, o):
             synced += 1
         else:
             skipped += 1
-    query("UPDATE stores SET shop_domain=%s,last_sync_at=now() WHERE id=%s AND seller_id=%s", (SHOPIFY_SHOP, store_id, user["id"]))
     return {"synced": synced, "skipped": skipped}
+
+
+def sync_shopify_products(seller_id, store_id):
+    nodes = shopify_graphql(shopify_token(), SHOPIFY_PRODUCTS_QUERY)["products"]["nodes"]
+    seen = []
+    for n in nodes:
+        price = (n.get("priceRangeV2") or {}).get("minVariantPrice") or {}
+        inv = n.get("totalInventory")
+        stock = "Out of Stock" if (inv is not None and inv <= 0) else "In Stock"
+        values = (
+            n["title"],
+            (n.get("description") or "")[:2000],
+            price.get("amount"),
+            price.get("currencyCode") or "USD",
+            stock,
+            (n.get("featuredImage") or {}).get("url"),
+            n.get("onlineStoreUrl"),
+            ", ".join(n.get("tags") or []),
+        )
+        existing = query(
+            "SELECT id FROM products WHERE seller_id=%s AND store_id=%s AND source='shopify' AND external_id=%s",
+            (seller_id, store_id, n["id"]),
+            one=True,
+        )
+        if existing:
+            p = query(
+                """UPDATE products SET title=%s,description=%s,price=%s,currency=%s,inventory_status=%s,image_url=%s,product_url=%s,tags=%s,updated_at=now()
+                   WHERE id=%s RETURNING *""",
+                (*values, existing["id"]),
+                one=True,
+            )
+        else:
+            p = query(
+                """INSERT INTO products(title,description,price,currency,inventory_status,image_url,product_url,tags,seller_id,store_id,source,external_id)
+                   VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'shopify',%s) RETURNING *""",
+                (*values, seller_id, store_id, n["id"]),
+                one=True,
+            )
+        index_source(seller_id, store_id, "product", p["id"], product_text(p), {"title": p["title"]})
+        seen.append(n["id"])
+    stale = query(
+        "SELECT id FROM products WHERE seller_id=%s AND store_id=%s AND source='shopify' AND NOT (external_id = ANY(%s::text[]))",
+        (seller_id, store_id, seen),
+        all_rows=True,
+    ) or []
+    for row in stale:
+        query("DELETE FROM knowledge_chunks WHERE seller_id=%s AND store_id=%s AND source_type='product' AND source_id=%s", (seller_id, store_id, row["id"]))
+        query("DELETE FROM products WHERE id=%s", (row["id"],))
+    return len(nodes)
+
+
+def _replace_shopify_policies(seller_id, store_id, items, kind):
+    """kind is 'policy' or 'page'. Old Shopify rows of that kind are removed, then re-created."""
+    prefix = "shopify" if kind == "policy" else "shopify-page"
+    old = query(
+        "SELECT id FROM policies WHERE seller_id=%s AND store_id=%s AND source=%s",
+        (seller_id, store_id, prefix),
+        all_rows=True,
+    ) or []
+    for row in old:
+        query("DELETE FROM knowledge_chunks WHERE seller_id=%s AND store_id=%s AND source_type='policy' AND source_id=%s", (seller_id, store_id, row["id"]))
+        query("DELETE FROM policies WHERE id=%s", (row["id"],))
+    count = 0
+    for title, body in items:
+        body = strip_html(body)[:6000]
+        if not title or not body:
+            continue
+        p = query(
+            "INSERT INTO policies(seller_id,store_id,title,content,source) VALUES(%s,%s,%s,%s,%s) RETURNING *",
+            (seller_id, store_id, title.strip(), body, prefix),
+            one=True,
+        )
+        index_source(seller_id, store_id, "policy", p["id"], f"Policy: {p['title']}. {p['content']}", {"title": p["title"]})
+        count += 1
+    return count
+
+
+def sync_shopify_policies(seller_id, store_id):
+    data = shopify_graphql(shopify_token(), SHOPIFY_POLICIES_QUERY)
+    pols = (data.get("shop") or {}).get("shopPolicies") or []
+    return _replace_shopify_policies(seller_id, store_id, [(x.get("title"), x.get("body")) for x in pols], "policy")
+
+
+def sync_shopify_pages(seller_id, store_id):
+    nodes = shopify_graphql(shopify_token(), SHOPIFY_PAGES_QUERY)["pages"]["nodes"]
+    return _replace_shopify_policies(seller_id, store_id, [(x.get("title"), x.get("body")) for x in nodes], "page")
+
+
+def live_shopify_order(seller_id, store_id, email, cands):
+    """Ask Shopify directly for the order, so brand-new orders work without pressing sync."""
+    if not (SHOPIFY_SHOP and SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET):
+        return None
+    try:
+        token = shopify_token()
+        for cand in list(cands)[:3]:
+            if not re.fullmatch(r"[A-Za-z0-9\-]+", cand):
+                continue
+            nodes = shopify_graphql(token, SHOPIFY_ORDER_LOOKUP, {"q": f"name:{cand}"})["orders"]["nodes"]
+            for raw in nodes:
+                o = map_shopify_order(raw)
+                if o["email"] == email and norm_order(o["order_number"]) == cand:
+                    upsert_shopify_order(seller_id, store_id, o)
+                    return query(
+                        """SELECT order_number,items,total,currency,status,tracking_number,expected_delivery
+                           FROM orders WHERE seller_id=%s AND store_id=%s AND order_number=%s""",
+                        (seller_id, store_id, o["order_number"]),
+                        one=True,
+                    )
+    except Exception as exc:
+        print(f"Live Shopify lookup failed: {exc}", flush=True)
+    return None
+
+
+@app.post("/api/stores/{store_id}/shopify/sync")
+def sync_shopify(store_id: int, user=Depends(current_user)):
+    owned_store(user, store_id)
+    result = sync_shopify_orders(user["id"], store_id)
+    query("UPDATE stores SET shop_domain=%s,last_sync_at=now() WHERE id=%s AND seller_id=%s", (SHOPIFY_SHOP, store_id, user["id"]))
+    return result
+
+
+@app.post("/api/stores/{store_id}/shopify/sync-all")
+def sync_shopify_all(store_id: int, user=Depends(current_user)):
+    """One click: products, store policies, pages and orders come from Shopify. Each part reports its own error."""
+    owned_store(user, store_id)
+    synced, errors = {}, {}
+    steps = [
+        ("products", sync_shopify_products),
+        ("policies", sync_shopify_policies),
+        ("pages", sync_shopify_pages),
+        ("orders", sync_shopify_orders),
+    ]
+    for name, fn in steps:
+        try:
+            synced[name] = fn(user["id"], store_id)
+        except HTTPException as exc:
+            errors[name] = str(exc.detail)
+        except Exception as exc:
+            errors[name] = str(exc)[:150]
+    query("UPDATE stores SET shop_domain=%s,last_sync_at=now() WHERE id=%s AND seller_id=%s", (SHOPIFY_SHOP, store_id, user["id"]))
+    return {"synced": synced, "errors": errors}
 
 
 # ---------------- tickets ----------------
@@ -967,7 +1141,7 @@ def analytics(store_id: int, user=Depends(current_user)):
 
 # ---------------- public chat ----------------
 def get_public_store(embed_key):
-    store = query("SELECT id,seller_id,name FROM stores WHERE embed_key=%s", (embed_key,), one=True)
+    store = query("SELECT id,seller_id,name,shop_domain FROM stores WHERE embed_key=%s", (embed_key,), one=True)
     if not store:
         raise HTTPException(404, "This store chat link is invalid.")
     return store
@@ -1030,6 +1204,8 @@ def public_chat(data: ChatIn):
                 (sid, stid, email, list(cands)),
                 one=True,
             )
+        if not order and email and cands and SHOPIFY_SHOP and store.get("shop_domain") == SHOPIFY_SHOP:
+            order = live_shopify_order(sid, stid, email, cands)
         order_context = bool(ORDER_WORD_RE.search(joined))
         if order:
             answer = format_order(order)
@@ -1409,6 +1585,12 @@ def dashboard_ui():
 
         <section id="sec-overview" class="sec">
           <div class="stats-grid" id="statsGrid"></div>
+          <div class="card">
+            <h2>Shopify Store Sync</h2>
+            <p style="color:var(--muted); margin:0 0 12px; line-height:1.6;">One click brings products, store policies, pages and orders from your connected Shopify store. The chatbot uses them automatically.</p>
+            <button type="button" id="syncAllBtn" class="btn" onclick="syncAll()">Sync Store from Shopify</button>
+            <p id="lastSync" style="color:var(--muted); font-size:12.5px; margin:10px 0 0;"></p>
+          </div>
           <div class="card">
             <h2>Store Activity</h2>
             <div id="chart" style="margin-bottom:16px;"></div>
@@ -1814,6 +1996,26 @@ def dashboard_ui():
         showToast(err.message, true);
       } finally {
         btn.disabled = false; btn.textContent = "Sync Shopify Orders";
+      }
+    }
+
+    async function syncAll() {
+      const btn = document.getElementById("syncAllBtn");
+      btn.disabled = true; btn.textContent = "Syncing... this can take a minute";
+      try {
+        const r = await api(`/api/stores/${activeStoreId}/shopify/sync-all`, { method: "POST" });
+        const s = r.synced || {};
+        const errs = Object.entries(r.errors || {});
+        const ord = s.orders ? s.orders.synced : 0;
+        let msg = `Synced: ${s.products ?? 0} products, ${(s.policies ?? 0) + (s.pages ?? 0)} policies/pages, ${ord} orders.`;
+        if (errs.length) msg += " Problems: " + errs.map(([k, v]) => k + " - " + v).join(" | ");
+        showToast(msg, errs.length > 0);
+        document.getElementById("lastSync").textContent = "Last sync: " + new Date().toLocaleString();
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false; btn.textContent = "Sync Store from Shopify";
       }
     }
 
